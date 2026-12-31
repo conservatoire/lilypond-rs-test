@@ -1082,3 +1082,78 @@ fn musicxml_segno_coda_other() {
         "{xml}"
     );
 }
+
+#[test]
+// Extended trill span in all three formats: LilyPond
+// \startTrillSpan / \stopTrillSpan, ABC !trill(! .. !trill)!,
+// MusicXML trill-mark with wavy-line start/stop. A wavy-line
+// continue in between is a span interior marker, no event.
+fn extended_trill_span() {
+    let music = parse_music("{ c'4\\startTrillSpan d'4 e'4\\stopTrillSpan }").unwrap();
+    let attachments: Vec<Vec<Attachment>> = music
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Note { attachments, .. } => Some(attachments.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attachments,
+        vec![
+            vec![Attachment::TrillStart],
+            vec![],
+            vec![Attachment::TrillEnd]
+        ]
+    );
+    assert_eq!(parse_music(&print_music(&music)).unwrap(), music);
+    let abc = print_abc(&music).unwrap();
+    assert!(abc.contains("!trill(!"), "abc: {abc}");
+    assert!(abc.contains("!trill)!"), "abc: {abc}");
+    assert_eq!(parse_abc(&abc).unwrap(), music);
+    let xml = print_musicxml(&music).unwrap();
+    assert!(xml.contains("<trill-mark/>"), "xml: {xml}");
+    assert!(xml.contains("<wavy-line type=\"start\""), "xml: {xml}");
+    assert!(xml.contains("<wavy-line type=\"stop\""), "xml: {xml}");
+    assert_eq!(parse_musicxml(&xml).unwrap(), music);
+    // Wavy-line continue between start and stop adds nothing.
+    let with_continue = r#"<score-partwise version="4.0"><part id="P1"><measure number="1"><attributes><divisions>1</divisions></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notations><ornaments><trill-mark/><wavy-line type="start" number="1"/></ornaments></notations></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notations><ornaments><wavy-line type="continue" number="1"/></ornaments></notations></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><notations><ornaments><wavy-line type="stop" number="1"/></ornaments></notations></note>
+</measure></part></score-partwise>"#;
+    assert_eq!(parse_musicxml(with_continue).unwrap(), music);
+}
+
+#[test]
+// ABC U: redefines a decoration symbol for the tune: T normally
+// means trill, here it means accent; a new symbol N means trill;
+// ~ redefined to a plain trill. Unknown decorations and symbols
+// conflicting with note letters are errors at the definition.
+fn abc_user_defined_symbols() {
+    let source = "X:1\nL:1/4\nU: T = !accent!\nU: N = !trill!\nU: ~ = !fermata!\nK:C\nTC ND ~E |\n";
+    let music = parse_abc(source).unwrap();
+    let names: Vec<Vec<Attachment>> = music
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Note { attachments, .. } => Some(attachments.clone()),
+            _ => None,
+        })
+        .collect();
+    let articulation = |name: &str| Attachment::Articulation {
+        name: name.to_string(),
+        direction: Direction::Neutral,
+    };
+    assert_eq!(
+        names,
+        vec![
+            vec![articulation("accent")],
+            vec![articulation("trill")],
+            vec![articulation("fermata")],
+        ]
+    );
+    assert!(parse_abc("X:1\nU: T = !nosuch!\nK:C\nTC |\n").is_err());
+    assert!(parse_abc("X:1\nU: C = !trill!\nK:C\nCC |\n").is_err());
+    assert!(parse_abc("X:1\nU: TT = !trill!\nK:C\nTC |\n").is_err());
+}

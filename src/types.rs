@@ -141,6 +141,12 @@ pub enum Attachment {
     PhrasingSlurEnd,
     BeamStart,
     BeamEnd,
+    /// Extended trill span start: LilyPond `\startTrillSpan`,
+    /// ABC `!trill(!`, MusicXML trill-mark with wavy-line start.
+    TrillStart,
+    /// Extended trill span end: LilyPond `\stopTrillSpan`,
+    /// ABC `!trill)!`, MusicXML wavy-line stop.
+    TrillEnd,
     /// Named articulation or ornament, e.g. `staccato`, `fermata`.
     Articulation {
         name: String,

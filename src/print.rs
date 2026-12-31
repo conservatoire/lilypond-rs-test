@@ -81,6 +81,8 @@ fn print_attachment(attachment: &Attachment) -> String {
         Attachment::PhrasingSlurEnd => "\\)".to_string(),
         Attachment::BeamStart => "[".to_string(),
         Attachment::BeamEnd => "]".to_string(),
+        Attachment::TrillStart => "\\startTrillSpan".to_string(),
+        Attachment::TrillEnd => "\\stopTrillSpan".to_string(),
         Attachment::CrescendoStart => "\\<".to_string(),
         Attachment::DecrescendoStart => "\\>".to_string(),
         Attachment::HairpinEnd => "\\!".to_string(),

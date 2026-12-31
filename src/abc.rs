@@ -132,6 +132,8 @@ impl Abc {
                         }
                     }
                 }
+                Attachment::TrillStart => out.push_str("!trill(!"),
+                Attachment::TrillEnd => out.push_str("!trill)!"),
                 Attachment::CrescendoStart => out.push_str("!<(!"),
                 Attachment::DecrescendoStart => out.push_str("!>(!"),
                 Attachment::HairpinEnd => out.push_str("!<)!"),

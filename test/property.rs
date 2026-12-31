@@ -366,3 +366,179 @@ fn generated_round_trips() {
         );
     }
 }
+
+// Plain note with given attachments, for extended features.
+fn featured_note(rng: &mut Rng, attachments: Vec<Attachment>) -> Event {
+    Event::Note {
+        pitch: pitch(rng),
+        duration: Duration::new(1, 4),
+        tie: false,
+        attachments,
+    }
+}
+
+// One extended feature per case, rotating by seed: simultaneous
+// branches, beams, phrasing slurs, directed articulations, bar
+// line kinds, partial, extended trill, breaks. Some features are
+// exact in only two formats; the known losses are pinned below.
+fn generate_extended(seed: u64) -> Music {
+    let mut rng = Rng(seed | 1);
+    let plain = |rng: &mut Rng| featured_note(rng, Vec::new());
+    let events = match seed % 8 {
+        0 => vec![
+            Event::Simultaneous(vec![
+                vec![plain(&mut rng), plain(&mut rng)],
+                vec![plain(&mut rng), plain(&mut rng)],
+            ]),
+            Event::BarCheck,
+            plain(&mut rng),
+        ],
+        1 => vec![
+            featured_note(&mut rng, vec![Attachment::BeamStart]),
+            featured_note(&mut rng, vec![Attachment::BeamEnd]),
+            Event::BarCheck,
+            plain(&mut rng),
+        ],
+        2 => vec![
+            featured_note(&mut rng, vec![Attachment::PhrasingSlurStart]),
+            featured_note(&mut rng, vec![Attachment::PhrasingSlurEnd]),
+            Event::BarCheck,
+            plain(&mut rng),
+        ],
+        3 => vec![
+            featured_note(
+                &mut rng,
+                vec![Attachment::Articulation {
+                    name: "staccato".to_string(),
+                    direction: Direction::Up,
+                }],
+            ),
+            featured_note(
+                &mut rng,
+                vec![Attachment::Articulation {
+                    name: "fermata".to_string(),
+                    direction: Direction::Down,
+                }],
+            ),
+            Event::BarCheck,
+            plain(&mut rng),
+        ],
+        4 => vec![
+            plain(&mut rng),
+            Event::BarLine(["||", "|.", ".|", "|"][(seed / 8 % 4) as usize].to_string()),
+            plain(&mut rng),
+        ],
+        5 => vec![
+            Event::Time { num: 4, den: 4 },
+            Event::Partial(Duration::new(1, 4)),
+            plain(&mut rng),
+            Event::BarCheck,
+            plain(&mut rng),
+            plain(&mut rng),
+        ],
+        6 => vec![
+            featured_note(&mut rng, vec![Attachment::TrillStart]),
+            plain(&mut rng),
+            featured_note(&mut rng, vec![Attachment::TrillEnd]),
+            Event::BarCheck,
+            plain(&mut rng),
+        ],
+        _ => vec![
+            plain(&mut rng),
+            if seed % 16 < 8 {
+                Event::LineBreak
+            } else {
+                Event::PageBreak
+            },
+            plain(&mut rng),
+        ],
+    };
+    Music { events }
+}
+
+// Expected form after a format with known losses. ABC has no
+// beams, phrasing slurs (plain slurs), articulation direction,
+// partial, or breaks; MusicXML has no phrasing-slur distinction
+// and writes both `||` and `|.` as light-heavy, read back `|.`.
+fn expected_after(music: &Music, abc: bool) -> Music {
+    fn map_attachments(attachments: &[Attachment], abc: bool) -> Vec<Attachment> {
+        attachments
+            .iter()
+            .filter_map(|attachment| match attachment {
+                Attachment::BeamStart | Attachment::BeamEnd if abc => None,
+                Attachment::PhrasingSlurStart => Some(Attachment::SlurStart),
+                Attachment::PhrasingSlurEnd => Some(Attachment::SlurEnd),
+                Attachment::Articulation { name, .. } if abc => Some(Attachment::Articulation {
+                    name: name.clone(),
+                    direction: Direction::Neutral,
+                }),
+                other => Some(other.clone()),
+            })
+            .collect()
+    }
+    fn map_events(events: &[Event], abc: bool) -> Vec<Event> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Partial(_) | Event::LineBreak | Event::PageBreak if abc => None,
+                Event::BarLine(kind) if abc && kind == "|" => Some(Event::BarCheck),
+                Event::BarLine(kind) if !abc && kind == "||" => {
+                    Some(Event::BarLine("|.".to_string()))
+                }
+                Event::Note {
+                    pitch,
+                    duration,
+                    tie,
+                    attachments,
+                } => Some(Event::Note {
+                    pitch: *pitch,
+                    duration: *duration,
+                    tie: *tie,
+                    attachments: map_attachments(attachments, abc),
+                }),
+                Event::Simultaneous(branches) => Some(Event::Simultaneous(
+                    branches
+                        .iter()
+                        .map(|branch| map_events(branch, abc))
+                        .collect(),
+                )),
+                other => Some(other.clone()),
+            })
+            .collect()
+    }
+    Music {
+        events: map_events(&music.events, abc),
+    }
+}
+
+#[test]
+// Extended features round-trip exactly in LilyPond, and in ABC
+// and MusicXML up to the documented known losses. Simultaneous
+// branches are an ABC conversion error, not a silent drop.
+fn extended_round_trips() {
+    for seed in 1..=160u64 {
+        let music = generate_extended(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
+        let lily = print_music(&music);
+        assert_eq!(
+            parse_music(&lily).unwrap(),
+            music,
+            "seed {seed}, lilypond: {lily}"
+        );
+        let xml = print_musicxml(&music).unwrap();
+        assert_eq!(
+            parse_musicxml(&xml).unwrap(),
+            expected_after(&music, false),
+            "seed {seed}, musicxml: {xml}"
+        );
+        if seed % 8 == 0 {
+            assert!(print_abc(&music).is_err(), "seed {seed}, abc simultaneous");
+        } else {
+            let abc = print_abc(&music).unwrap();
+            assert_eq!(
+                parse_abc(&abc).unwrap(),
+                expected_after(&music, true),
+                "seed {seed}, abc: {abc}"
+            );
+        }
+    }
+}

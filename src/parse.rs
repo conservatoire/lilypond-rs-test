@@ -747,6 +747,12 @@ impl Parser<'_> {
                 // other command so sequence parsing can handle it.
                 let saved = self.pos;
                 match self.read_command() {
+                    Some(name) if name == "startTrillSpan" => {
+                        attachments.push(Attachment::TrillStart);
+                    }
+                    Some(name) if name == "stopTrillSpan" => {
+                        attachments.push(Attachment::TrillEnd);
+                    }
                     Some(name) if ARTICULATIONS.contains(&name.as_str()) => {
                         attachments.push(Attachment::Articulation {
                             name,

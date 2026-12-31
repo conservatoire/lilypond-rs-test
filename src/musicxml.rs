@@ -769,6 +769,13 @@ impl Xml {
                 Attachment::Fingering(digit) => {
                     technical.push_str(&format!("<fingering>{digit}</fingering>"));
                 }
+                // Extended trill: mark plus wavy line span.
+                Attachment::TrillStart => {
+                    ornaments.push_str("<trill-mark/><wavy-line type=\"start\" number=\"1\"/>");
+                }
+                Attachment::TrillEnd => {
+                    ornaments.push_str("<wavy-line type=\"stop\" number=\"1\"/>");
+                }
                 _ => {}
             }
         }

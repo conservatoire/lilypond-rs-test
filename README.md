@@ -34,6 +34,10 @@ from ABC and MusicXML:
   documented extension here), grace notes with explicit durations,
   fingerings, inline key/metre/tempo fields; unrepresentable events
   are an error, not silently dropped
+- Extended trill spans in all three formats: LilyPond
+  `\startTrillSpan` / `\stopTrillSpan`, ABC `!trill(!` ..
+  `!trill)!`, MusicXML `trill-mark` with `wavy-line` start/stop
+  (`continue` is a span interior marker, no event)
 - ABC input (`parse_abc`): header and inline fields (metre, unit
   length with metre-based default, tempo, key with clef), key
   signature and within-bar accidental state resolved into pitch
@@ -43,7 +47,10 @@ from ABC and MusicXML:
   (shorthand `~` roll, `H`/`L`/`M`/`O`/`P`/`S`/`T`/`u`/`v`, the
   common non-standard `R` roll and `J` slide, and `!...!` names),
   dynamics/hairpins,
-  annotations, broken rhythm, bar lines, and volta repeats with
+  annotations, broken rhythm, bar lines, `U:` symbol
+  redefinition (one symbol per field, replacing its built-in
+  meaning; unknown decorations and note-letter symbols are
+  errors), and volta repeats with
   endings (including implicit repeat starts). The last ending is
   bounded by the first ending's duration, as ABC gives it no
   explicit end marker. Header metadata other than metre, unit
@@ -87,7 +94,11 @@ specification, not from implementation output. A deterministic
 fixed-seed generator (`test/property.rs`, no dependency) also
 builds neutral music inside the mutually representable subset and
 pins exact round trips through all three formats and both mutual
-paths. The articulation names `roll`, `slide`, `breath`, `snap`,
+paths (240 cases), plus extended features (simultaneous
+branches, beams, phrasing slurs, directed articulations, bar
+line kinds, partial, extended trill, breaks; 160 cases) exact
+in LilyPond and exact up to the known losses above in ABC and
+MusicXML. The articulation names `roll`, `slide`, `breath`, `snap`,
 and `invertedfermata` come from ABC/MusicXML and have no LilyPond
 script; canonical printing writes them literally so the neutral
 form round-trips, but they are not valid LilyPond scripts.
@@ -111,8 +122,7 @@ Not yet defined, and deliberately not invented here:
   transpose/chordmode/lyrics modes, explicit ABC key signatures,
   ABC multi-voice layout, MusicXML score-timewise and opus,
   MusicXML cue notes (no cue flag in the neutral form), pedal /
-  octave-shift / dashes / bracket directions, ABC `U:` symbol
-  redefinition and symbol lines
+  octave-shift / dashes / bracket directions, ABC symbol lines
 - Scheme embedding
 - `\header`, `\score`, and `\layout` semantics
 - Note-name languages other than the default (nederlands)

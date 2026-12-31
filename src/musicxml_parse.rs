@@ -1071,6 +1071,30 @@ impl Interpreter {
                 "ornaments" => {
                     let direction = placement_direction(child.attr("placement"));
                     for ornament in &child.children {
+                        // Wavy line bounds an extended trill span.
+                        if ornament.name == "wavy-line" {
+                            match ornament.attr("type") {
+                                Some("start") => {
+                                    // A trill-mark just read is the
+                                    // span start, not a plain trill.
+                                    if matches!(
+                                        attachments.last(),
+                                        Some(Attachment::Articulation { name, .. })
+                                            if name == "trill"
+                                    ) {
+                                        attachments.pop();
+                                    }
+                                    attachments.push(Attachment::TrillStart);
+                                }
+                                Some("stop") => attachments.push(Attachment::TrillEnd),
+                                // Span interior marker, no event.
+                                Some("continue") => {}
+                                _ => {
+                                    return Err(Self::error("unsupported wavy-line type"));
+                                }
+                            }
+                            continue;
+                        }
                         let name = match ornament.name.as_str() {
                             "other-ornament" => ornament.text.trim().to_string(),
                             "trill-mark" => "trill".to_string(),
@@ -1078,7 +1102,6 @@ impl Interpreter {
                             "inverted-mordent" => "prall".to_string(),
                             "turn" => "turn".to_string(),
                             "inverted-turn" => "reverseturn".to_string(),
-                            "wavy-line" => continue,
                             _ => {
                                 return Err(Self::error(&format!(
                                     "unsupported ornament {}",

@@ -7,7 +7,8 @@
 // bar over the key signature, chords, rests z, spacer rests x,
 // multi-measure rests Z, ties, slurs, tuplets (p:q:r and (p,
 // grace notes, decorations and !...! symbols, dynamics and
-// hairpins, annotations, broken rhythm > <, bar lines, volta
+// hairpins, annotations, broken rhythm > <, bar lines, U: symbol
+// redefinition, extended trill !trill(! .. !trill)!, volta
 // repeats with endings, and comments. Multiple voices, lyrics,
 // explicit key signatures, and transposition are errors rather
 // than silently dropped; they are undefined in the neutral form.
@@ -42,6 +43,8 @@ struct Parser {
     next_factor: Option<(u32, u32)>,
     body_started: bool,
     voices: Vec<String>,
+    // U: user-defined decoration symbols, char to decoration name.
+    user_symbols: HashMap<char, String>,
 }
 
 impl Parser {
@@ -620,11 +623,21 @@ impl Parser {
             return Err(self.error("unterminated decoration symbol"));
         }
         self.pos += 1;
+        let attachment = self.decoration_named(&name)?;
+        self.pending.push(attachment);
+        Ok(())
+    }
+
+    // Attachment for a decoration name, as in !name!.
+    fn decoration_named(&self, name: &str) -> Result<Attachment, ParseError> {
+        let name = name.to_string();
         let attachment = match name.as_str() {
             "ppppp" | "pppp" | "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff" | "ffff"
             | "fffff" | "sfz" | "sffz" | "sf" | "spp" | "sp" | "rfz" | "fz" | "fp" => {
                 Attachment::Dynamic(name)
             }
+            "trill(" => Attachment::TrillStart,
+            "trill)" => Attachment::TrillEnd,
             "<(" | "crescendo(" => Attachment::CrescendoStart,
             ">(" | "diminuendo(" => Attachment::DecrescendoStart,
             "<)" | "crescendo)" | ">)" | "diminuendo)" => Attachment::HairpinEnd,
@@ -663,8 +676,7 @@ impl Parser {
             },
             _ => return Err(self.error(&format!("unsupported decoration !{name}!"))),
         };
-        self.pending.push(attachment);
-        Ok(())
+        Ok(attachment)
     }
 
     // Quoted annotation "..." before a note. A leading ^ or _
@@ -836,6 +848,7 @@ impl Parser {
                     return Err(self.error("multiple ABC voices are undefined"));
                 }
             }
+            'U' => self.user_symbol_field(value)?,
             'W' | 'w' => {
                 return Err(self.error("ABC lyrics are undefined"));
             }
@@ -844,6 +857,45 @@ impl Parser {
             }
             _ => return Err(self.error(&format!("unsupported ABC field {letter}:"))),
         }
+        Ok(())
+    }
+
+    // U: field: redefine one decoration symbol, as in
+    // `U: T = !accent!`. The symbol then means that decoration
+    // in the body, replacing any built-in meaning.
+    fn user_symbol_field(&mut self, value: &str) -> Result<(), ParseError> {
+        let (symbol, decoration) = value
+            .split_once('=')
+            .ok_or_else(|| self.error("invalid U: field"))?;
+        let mut symbol_chars = symbol.trim().chars();
+        let symbol = symbol_chars
+            .next()
+            .filter(|_| symbol_chars.next().is_none())
+            .ok_or_else(|| self.error("U: symbol must be one character"))?;
+        // Note letters and structural characters keep their meaning.
+        if matches!(
+            symbol,
+            'A'..='G' | 'a'..='g' | 'z' | 'x' | 'y' | 'Z' | '|' | ':' | '[' | ']' | '('
+                | ')' | '{' | '}' | '<' | '>' | '-' | '\'' | ',' | '"' | '%' | '!' | '+'
+                | '/' | '0'..='9'
+        ) || symbol.is_whitespace()
+        {
+            return Err(self.error("U: symbol conflicts with ABC notation"));
+        }
+        let decoration = decoration.trim();
+        let name = decoration
+            .strip_prefix('!')
+            .and_then(|rest| rest.strip_suffix('!'))
+            .or_else(|| {
+                decoration
+                    .strip_prefix('+')
+                    .and_then(|rest| rest.strip_suffix('+'))
+            })
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| self.error("U: decoration must be !name!"))?;
+        // Reject unknown decorations at the definition.
+        self.decoration_named(name)?;
+        self.user_symbols.insert(symbol, name.to_string());
         Ok(())
     }
 
@@ -893,6 +945,13 @@ impl Parser {
                 self.pos += 2;
                 let value = self.field_value(false);
                 self.field(c, &value)?;
+                continue;
+            }
+            // U: redefined symbol replaces its built-in meaning.
+            if let Some(name) = self.user_symbols.get(&c).cloned() {
+                self.pos += 1;
+                let attachment = self.decoration_named(&name)?;
+                self.pending.push(attachment);
                 continue;
             }
             match c {
@@ -1121,6 +1180,7 @@ pub fn parse_abc(source: &str) -> Result<Music, ParseError> {
         next_factor: None,
         body_started: false,
         voices: Vec::new(),
+        user_symbols: HashMap::new(),
     }
     .parse()
 }
