@@ -94,11 +94,26 @@ impl Abc {
                         "accent" => "L",
                         "mordent" => "M",
                         "coda" => "O",
+                        "prall" => "P",
                         "segno" => "S",
                         "trill" => "T",
                         "upbow" => "u",
                         "downbow" => "v",
-                        "turn" => "R",
+                        "roll" => "~",
+                        // Long decoration names where ABC has no
+                        // shorthand letter.
+                        "turn" => "!turn!",
+                        "slide" => "!slide!",
+                        "tenuto" => "!tenuto!",
+                        "staccatissimo" => "!wedge!",
+                        "reverseturn" => "!invertedturn!",
+                        "invertedfermata" => "!invertedfermata!",
+                        "open" => "!open!",
+                        "stopped" => "!+!",
+                        "snap" => "!snap!",
+                        "arpeggio" => "!arpeggio!",
+                        "thumb" => "!thumb!",
+                        "breath" => "!breath!",
                         _ => {
                             return Err(Self::error(&format!(
                                 "articulation {name} has no ABC mapping"
@@ -107,7 +122,15 @@ impl Abc {
                     });
                 }
                 Attachment::Dynamic(name) => {
-                    out.push_str(&format!("!{name}!"));
+                    // Only dynamics ABC decoration names cover.
+                    match name.as_str() {
+                        "ppppp" | "pppp" | "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff"
+                        | "fff" | "ffff" | "fffff" | "sfz" | "sffz" | "sf" | "spp" | "sp"
+                        | "rfz" | "fz" | "fp" => out.push_str(&format!("!{name}!")),
+                        _ => {
+                            return Err(Self::error(&format!("dynamic {name} has no ABC mapping")));
+                        }
+                    }
                 }
                 Attachment::CrescendoStart => out.push_str("!<(!"),
                 Attachment::DecrescendoStart => out.push_str("!>(!"),
@@ -226,11 +249,13 @@ impl Abc {
                 // duration is taken as a count of whole notes.
                 let mut part = Self::decorations(attachments)?;
                 part.push('Z');
-                if duration.num != duration.den {
-                    part.push_str(&Self::duration(Duration::new(
-                        duration.num,
-                        duration.den * 4,
-                    )));
+                // The count after Z is in whole notes directly.
+                if *duration != Duration::new(1, 1) {
+                    if duration.den == 1 {
+                        part.push_str(&format!("{}", duration.num));
+                    } else {
+                        part.push_str(&format!("{}/{}", duration.num, duration.den));
+                    }
                 }
                 self.push_token(&part);
                 self.bar_alters.clear();
@@ -307,12 +332,15 @@ impl Abc {
                         return Err(Self::error("ABC repeat count other than 2"));
                     }
                     self.out.push_str(" |:");
+                    // Repeat bar lines reset accidental state.
+                    self.bar_alters.clear();
                     self.events(events)?;
                     if alternatives.is_empty() {
                         self.out.push_str(" :|");
                     } else {
                         for (index, alternative) in alternatives.iter().enumerate() {
                             self.out.push_str(&format!(" |{}", index + 1));
+                            self.bar_alters.clear();
                             self.events(alternative)?;
                             if index + 1 < alternatives.len() {
                                 self.out.push_str(" :|");
@@ -381,6 +409,12 @@ impl Abc {
         attachments: &[Attachment],
     ) -> Result<(), ConversionError> {
         let mut part = Self::decorations(attachments)?;
+        if letter == 'x' && duration.num == 0 {
+            // Zero-length spacer is the ABC spacing spacer y.
+            part.push('y');
+            self.push_token(&part);
+            return Ok(());
+        }
         part.push(letter);
         part.push_str(&Self::duration(duration));
         self.push_token(&part);
@@ -396,7 +430,8 @@ impl Abc {
     }
 }
 
-// Notes/chords/rests directly inside a tuplet, for the r count.
+// Slots directly inside a tuplet, for the r count. A nested
+// tuplet is one slot; grace notes are not slots.
 fn count_tuplet_notes(events: &[Event]) -> usize {
     events
         .iter()
@@ -407,6 +442,7 @@ fn count_tuplet_notes(events: &[Event]) -> usize {
                     | Event::Chord { .. }
                     | Event::Rest { .. }
                     | Event::Spacer { .. }
+                    | Event::Tuplet { .. }
             )
         })
         .count()

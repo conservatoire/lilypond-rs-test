@@ -34,8 +34,10 @@ struct Parser {
     bar_alters: HashMap<(Step, i32), i32>,
     // Decorations/slur starts waiting for the next note-like event.
     pending: Vec<Attachment>,
-    // Open tuplet: (num, den, remaining count, collected events).
-    tuplet: Option<(u32, u32, usize, Vec<Event>)>,
+    // Open tuplets, innermost last: (num, den, remaining count,
+    // collected events). A nested tuplet counts as one slot of its
+    // parent when it closes.
+    tuplets: Vec<(u32, u32, usize, Vec<Event>)>,
     // Broken-rhythm factor for the next note duration.
     next_factor: Option<(u32, u32)>,
     body_started: bool,
@@ -91,27 +93,49 @@ impl Parser {
         }
     }
 
-    // Emit an event, collecting it into an open tuplet when it is
-    // note-like.
+    // Emit an event, collecting it into open tuplets when it is
+    // note-like. Grace notes collect without counting as a slot.
     fn emit(&mut self, event: Event) {
-        let note_like = matches!(
+        let counts = matches!(
             event,
-            Event::Note { .. } | Event::Chord { .. } | Event::Rest { .. } | Event::Spacer { .. }
+            Event::Note { .. }
+                | Event::Chord { .. }
+                | Event::Rest { .. }
+                | Event::Spacer { .. }
+                | Event::Tuplet { .. }
         );
-        if note_like && let Some((_, _, remaining, collected)) = &mut self.tuplet {
-            collected.push(event);
-            *remaining -= 1;
-            if *remaining == 0 {
-                let (num, den, _, collected) = self.tuplet.take().unwrap();
-                self.marks.push(Mark::Event(Event::Tuplet {
-                    num,
-                    den,
-                    events: collected,
-                }));
-            }
+        if (counts || matches!(event, Event::Grace { .. })) && !self.tuplets.is_empty() {
+            self.emit_into_tuplet(event, counts);
             return;
         }
         self.marks.push(Mark::Event(event));
+    }
+
+    // Place an event in the innermost tuplet, closing and
+    // cascading outward while slot counts run out.
+    fn emit_into_tuplet(&mut self, event: Event, counts: bool) {
+        let mut event = event;
+        let mut counts = counts;
+        loop {
+            let Some((_, _, remaining, collected)) = self.tuplets.last_mut() else {
+                self.marks.push(Mark::Event(event));
+                return;
+            };
+            collected.push(event);
+            if counts {
+                *remaining = remaining.saturating_sub(1);
+            }
+            if *remaining > 0 {
+                return;
+            }
+            let (num, den, _, collected) = self.tuplets.pop().unwrap();
+            event = Event::Tuplet {
+                num,
+                den,
+                events: collected,
+            };
+            counts = true;
+        }
     }
 
     // Emit a non-note event, flushing an open tuplet first.
@@ -120,16 +144,25 @@ impl Parser {
         self.marks.push(Mark::Event(event));
     }
 
-    // Close an open tuplet with however many notes it collected.
+    // Close all open tuplets with however many notes they
+    // collected, innermost first.
     fn flush_tuplet(&mut self) {
-        if let Some((num, den, _, collected)) = self.tuplet.take()
-            && !collected.is_empty()
-        {
-            self.marks.push(Mark::Event(Event::Tuplet {
+        while let Some((num, den, _, collected)) = self.tuplets.pop() {
+            if collected.is_empty() {
+                continue;
+            }
+            let event = Event::Tuplet {
                 num,
                 den,
                 events: collected,
-            }));
+            };
+            match self.tuplets.last_mut() {
+                Some((_, _, remaining, parent)) => {
+                    parent.push(event);
+                    *remaining = remaining.saturating_sub(1);
+                }
+                None => self.marks.push(Mark::Event(event)),
+            }
         }
     }
 
@@ -172,10 +205,10 @@ impl Parser {
             }
             false
         }
-        if let Some((_, _, _, collected)) = &mut self.tuplet
-            && attach(collected, attachment.clone())
-        {
-            return Ok(());
+        for (_, _, _, collected) in self.tuplets.iter_mut().rev() {
+            if attach(collected, attachment.clone()) {
+                return Ok(());
+            }
         }
         for mark in self.marks.iter_mut().rev() {
             if let Mark::Event(event) = mark
@@ -209,10 +242,10 @@ impl Parser {
             }
             false
         }
-        if let Some((_, _, _, collected)) = &mut self.tuplet
-            && scale(collected, num, den)
-        {
-            return Ok(());
+        for (_, _, _, collected) in self.tuplets.iter_mut().rev() {
+            if scale(collected, num, den) {
+                return Ok(());
+            }
         }
         for mark in self.marks.iter_mut().rev() {
             if let Mark::Event(event) = mark
@@ -423,9 +456,12 @@ impl Parser {
                 });
                 Ok(true)
             }
-            Some('z' | 'x' | 'Z' | 'X') => {
+            Some('z' | 'x' | 'Z' | 'X' | 'y') => {
                 let letter = self.bump().unwrap();
-                let duration = if letter == 'Z' || letter == 'X' {
+                let duration = if letter == 'y' {
+                    // Invisible spacing spacer, no time value.
+                    Duration::new(0, 1)
+                } else if letter == 'Z' || letter == 'X' {
                     // Multi-measure rest: the count is in whole
                     // notes, matching print_abc.
                     let (num, den) = self.duration_ratio()?;
@@ -436,12 +472,17 @@ impl Parser {
                 let mut attachments = Vec::new();
                 self.take_pending(&mut attachments);
                 self.body_started = true;
+                if letter == 'Z' || letter == 'X' {
+                    // A multi-measure rest spans bar lines, so
+                    // accidental state resets across it.
+                    self.bar_alters.clear();
+                }
                 self.emit(match letter {
                     'z' => Event::Rest {
                         duration,
                         attachments,
                     },
-                    'x' => Event::Spacer {
+                    'x' | 'y' => Event::Spacer {
                         duration,
                         attachments,
                     },
@@ -534,7 +575,7 @@ impl Parser {
         self.body_started = true;
         // Grace notes attach to the following note and do not count
         // toward a tuplet; pending decorations stay for that note.
-        self.marks.push(Mark::Event(Event::Grace { kind, events }));
+        self.emit(Event::Grace { kind, events });
         Ok(())
     }
 
@@ -551,7 +592,11 @@ impl Parser {
             'T' => "trill",
             'u' => "upbow",
             'v' => "downbow",
-            'R' => "turn",
+            '~' => "roll",
+            // Non-standard shorthand in common use: R roll,
+            // J slide up to the note.
+            'R' => "roll",
+            'J' => "slide",
             _ => return,
         };
         self.pending.push(Attachment::Articulation {
@@ -584,10 +629,36 @@ impl Parser {
             ">(" | "diminuendo(" => Attachment::DecrescendoStart,
             "<)" | "crescendo)" | ">)" | "diminuendo)" => Attachment::HairpinEnd,
             "0" | "1" | "2" | "3" | "4" | "5" => Attachment::Fingering(name.parse().unwrap()),
-            "staccato" | "fermata" | "accent" | "tenuto" | "marcato" | "portato" | "trill"
-            | "mordent" | "turn" | "upbow" | "downbow" | "segno" | "coda" | "open" | "stopped"
-            | "harmonic" | "thumb" | "heel" | "toe" => Attachment::Articulation {
+            "staccato" | "fermata" | "invertedfermata" | "accent" | "tenuto" | "trill"
+            | "mordent" | "turn" | "upbow" | "downbow" | "segno" | "coda" | "open" | "thumb"
+            | "roll" | "slide" | "breath" | "snap" | "arpeggio" => Attachment::Articulation {
                 name,
+                direction: Direction::Neutral,
+            },
+            // ABC decoration names for the mordent family and the
+            // inverted turn, under their neutral names.
+            "lowermordent" => Attachment::Articulation {
+                name: "mordent".to_string(),
+                direction: Direction::Neutral,
+            },
+            "uppermordent" | "pralltriller" => Attachment::Articulation {
+                name: "prall".to_string(),
+                direction: Direction::Neutral,
+            },
+            "invertedturn" => Attachment::Articulation {
+                name: "reverseturn".to_string(),
+                direction: Direction::Neutral,
+            },
+            "wedge" => Attachment::Articulation {
+                name: "staccatissimo".to_string(),
+                direction: Direction::Neutral,
+            },
+            ">" | "emphasis" => Attachment::Articulation {
+                name: "accent".to_string(),
+                direction: Direction::Neutral,
+            },
+            "+" | "plus" => Attachment::Articulation {
+                name: "stopped".to_string(),
                 direction: Direction::Neutral,
             },
             _ => return Err(self.error(&format!("unsupported decoration !{name}!"))),
@@ -652,8 +723,10 @@ impl Parser {
         if num == 0 || den == 0 {
             return Err(self.error("invalid tuplet"));
         }
-        self.flush_tuplet();
-        self.tuplet = Some((num, den, count.unwrap_or(num) as usize, Vec::new()));
+        // A tuplet marker inside an open tuplet nests; it counts
+        // as one slot of the parent when it closes.
+        self.tuplets
+            .push((num, den, count.unwrap_or(num) as usize, Vec::new()));
         Ok(true)
     }
 
@@ -847,7 +920,7 @@ impl Parser {
                     self.pos += 1;
                     self.attach_last(Attachment::SlurEnd)?;
                 }
-                '.' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u' | 'v' | 'R' => {
+                '.' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u' | 'v' | 'R' | '~' | 'J' => {
                     self.pos += 1;
                     self.decoration(c);
                 }
@@ -1044,7 +1117,7 @@ pub fn parse_abc(source: &str) -> Result<Music, ParseError> {
         key_alters: HashMap::new(),
         bar_alters: HashMap::new(),
         pending: Vec::new(),
-        tuplet: None,
+        tuplets: Vec::new(),
         next_factor: None,
         body_started: false,
         voices: Vec::new(),

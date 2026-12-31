@@ -4,8 +4,8 @@
 // MusicXML specification, not from implementation output.
 
 use lilypond::{
-    Attachment, ChordNote, Direction, Duration, Event, GraceKind, Mode, Pitch, RepeatKind, Step,
-    parse_abc, parse_music, parse_musicxml, print_abc, print_music, print_musicxml,
+    Attachment, ChordNote, Direction, Duration, Event, GraceKind, Mode, Music, Pitch, RepeatKind,
+    Step, parse_abc, parse_music, parse_musicxml, print_abc, print_music, print_musicxml,
 };
 
 // Pitch helper.
@@ -489,8 +489,14 @@ fn musicxml_output() {
         ),
         "{xml}"
     );
-    assert!(xml.contains("<tuplet type=\"start\"/>"), "{xml}");
-    assert!(xml.contains("<tuplet type=\"stop\"/>"), "{xml}");
+    assert!(
+        xml.contains("<tuplet type=\"start\" number=\"1\">"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<tuplet type=\"stop\" number=\"1\"/>"),
+        "{xml}"
+    );
     // F sharp is in the key signature: no accidental element.
     assert!(!xml.contains("<accidental>"), "{xml}");
     // Divisions make triplet eighths integral: sounding 1/12 whole
@@ -873,4 +879,206 @@ fn mutual_conversion_round_trip() {
     assert_eq!(via_xml, music);
     let via_xml_abc = parse_abc(&print_abc(&via_xml).unwrap()).unwrap();
     assert_eq!(via_xml_abc, music);
+}
+
+#[test]
+// Nested tuplets: a tuplet inside a tuplet counts as one slot of
+// the outer group in ABC, and carries a distinct bracket number
+// with its own actual/normal ratio in MusicXML, while
+// time-modification carries the combined ratio (3/2 * 3/2 = 9/4).
+fn nested_tuplets() {
+    let source = "{ \\tuplet 3/2 { c'8 \\tuplet 3/2 { d'16 e' f' } g'8 } a'4 }";
+    let music = parse_music(source).unwrap();
+    assert_eq!(
+        music.events[0],
+        Event::Tuplet {
+            num: 3,
+            den: 2,
+            events: vec![
+                note(Step::C, 0, 4, 1, 8),
+                Event::Tuplet {
+                    num: 3,
+                    den: 2,
+                    events: vec![
+                        note(Step::D, 0, 4, 1, 16),
+                        note(Step::E, 0, 4, 1, 16),
+                        note(Step::F, 0, 4, 1, 16),
+                    ],
+                },
+                note(Step::G, 0, 4, 1, 8),
+            ],
+        }
+    );
+    let abc = print_abc(&music).unwrap();
+    assert_eq!(parse_abc(&abc).unwrap(), music, "abc: {abc}");
+    // The same nesting written directly in ABC.
+    assert_eq!(
+        parse_abc("L:1/4\n(3:2:3 C/2 (3:2:3 D/4 E/4 F/4 G/2 A\n").unwrap(),
+        music
+    );
+    let xml = print_musicxml(&music).unwrap();
+    assert!(
+        xml.contains("<actual-notes>9</actual-notes><normal-notes>4</normal-notes>"),
+        "{xml}"
+    );
+    assert!(
+        xml.contains("<tuplet type=\"start\" number=\"2\">"),
+        "{xml}"
+    );
+    assert_eq!(parse_musicxml(&xml).unwrap(), music, "xml: {xml}");
+    // Bracketless nested tuplets are inferred from the combined
+    // time-modification ratio changing 3/2 -> 9/4 -> 3/2.
+    let bracketless = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
+<attributes><divisions>36</divisions></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>12</duration><voice>1</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>16th</type><time-modification><actual-notes>9</actual-notes><normal-notes>4</normal-notes></time-modification></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>16th</type><time-modification><actual-notes>9</actual-notes><normal-notes>4</normal-notes></time-modification></note>
+<note><pitch><step>F</step><octave>4</octave></pitch><duration>4</duration><voice>1</voice><type>16th</type><time-modification><actual-notes>9</actual-notes><normal-notes>4</normal-notes></time-modification></note>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>12</duration><voice>1</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>
+<note><pitch><step>A</step><octave>4</octave></pitch><duration>36</duration><voice>1</voice><type>quarter</type></note>
+</measure></part></score-partwise>"#;
+    assert_eq!(parse_musicxml(bracketless).unwrap(), music);
+}
+
+#[test]
+// ABC decoration shorthand ~ (roll) and J (slide), long names
+// !roll! !lowermordent! !uppermordent! !wedge!, the spacing
+// spacer y, and a multi-measure rest count in whole notes.
+fn abc_decorations_and_spacer() {
+    let music = parse_abc("L:1/4\n~C JD !roll!E !lowermordent!F !uppermordent!G !wedge!A y B Z3\n")
+        .unwrap();
+    let names: Vec<String> = music
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Note { attachments, .. } => {
+                attachments.iter().find_map(|attachment| match attachment {
+                    Attachment::Articulation { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["roll", "slide", "roll", "mordent", "prall", "staccatissimo"]
+    );
+    assert_eq!(
+        music.events[6],
+        Event::Spacer {
+            duration: Duration::new(0, 1),
+            attachments: Vec::new(),
+        }
+    );
+    assert_eq!(
+        music.events[8],
+        Event::MultiMeasureRest {
+            duration: Duration::new(3, 1),
+            attachments: Vec::new(),
+        }
+    );
+    // Roll and slide round-trip through ABC and MusicXML.
+    let ornamented = parse_abc("L:1/4\n~C JD\n").unwrap();
+    assert_eq!(
+        parse_abc(&print_abc(&ornamented).unwrap()).unwrap(),
+        ornamented
+    );
+    assert_eq!(
+        parse_musicxml(&print_musicxml(&ornamented).unwrap()).unwrap(),
+        ornamented
+    );
+}
+
+#[test]
+// MusicXML direction words beside a metronome in a separate
+// direction-type element are tempo text; words alone are a text
+// attachment; a sound tempo also makes words tempo text; cue
+// notes and unsupported direction types are rejected, not
+// silently read as ordinary notes or dropped.
+fn musicxml_direction_words_and_cue() {
+    let split = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
+<attributes><divisions>1</divisions></attributes>
+<direction placement="above"><direction-type><words>Allegro</words></direction-type><direction-type><metronome><beat-unit>quarter</beat-unit><per-minute>132</per-minute></metronome></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+<direction placement="above"><direction-type><words>dolce</words></direction-type></direction>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+</measure></part></score-partwise>"#;
+    let music = parse_musicxml(split).unwrap();
+    assert_eq!(
+        music.events,
+        vec![
+            Event::Tempo {
+                text: Some("Allegro".to_string()),
+                duration: Some(Duration::new(1, 4)),
+                bpm: Some(132),
+            },
+            note(Step::C, 0, 4, 1, 4),
+            Event::Note {
+                pitch: pitch(Step::D, 0, 4),
+                duration: Duration::new(1, 4),
+                tie: false,
+                attachments: vec![Attachment::Text {
+                    direction: Direction::Up,
+                    text: "dolce".to_string(),
+                }],
+            },
+        ]
+    );
+    let sound = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
+<attributes><divisions>1</divisions></attributes>
+<direction placement="above"><direction-type><words>Andante</words></direction-type><sound tempo="72"/></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+</measure></part></score-partwise>"#;
+    assert_eq!(
+        parse_musicxml(sound).unwrap().events[0],
+        Event::Tempo {
+            text: Some("Andante".to_string()),
+            duration: None,
+            bpm: Some(72),
+        }
+    );
+    // Tempo with bpm but no beat unit round-trips via sound tempo.
+    let tempo = Music {
+        events: vec![
+            Event::Tempo {
+                text: Some("Andante".to_string()),
+                duration: None,
+                bpm: Some(72),
+            },
+            note(Step::C, 0, 4, 1, 4),
+        ],
+    };
+    assert_eq!(
+        parse_musicxml(&print_musicxml(&tempo).unwrap()).unwrap(),
+        tempo
+    );
+    let cue = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
+<attributes><divisions>1</divisions></attributes>
+<note><cue/><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+</measure></part></score-partwise>"#;
+    assert!(parse_musicxml(cue).is_err());
+    let pedal = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
+<attributes><divisions>1</divisions></attributes>
+<direction><direction-type><pedal type="start"/></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+</measure></part></score-partwise>"#;
+    assert!(parse_musicxml(pedal).is_err());
+}
+
+#[test]
+// Segno and coda are MusicXML direction types and round-trip;
+// articulations without a dedicated MusicXML element are carried
+// by other-articulation rather than dropped.
+fn musicxml_segno_coda_other() {
+    for source in ["{ c'4\\segno d'4\\coda }", "{ c'4\\espressivo }"] {
+        let music = parse_music(source).unwrap();
+        let xml = print_musicxml(&music).unwrap();
+        assert_eq!(parse_musicxml(&xml).unwrap(), music, "xml: {xml}");
+    }
+    let xml = print_musicxml(&parse_music("{ c'4\\segno }").unwrap()).unwrap();
+    assert!(
+        xml.contains("<direction-type><segno/></direction-type>"),
+        "{xml}"
+    );
 }

@@ -9,4 +9,8 @@ description = "LilyPond, ABC, and MusicXML mutual conversion library in Rust"
 name = "formal"
 path = "test/formal.rs"
 
+[[test]]
+name = "property"
+path = "test/property.rs"
+
 [profile.release]

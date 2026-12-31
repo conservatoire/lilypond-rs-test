@@ -23,38 +23,57 @@ from ABC and MusicXML:
   repeated `*n/m` scaling (inherited with the duration), duration
   inheritance, rests, spacer rests, multi-measure rests, ties
   (including per-note chord ties), bar checks and bar lines
-- Tuplets (`\tuplet`, `\times`), slurs, phrasing slurs, beams,
+- Tuplets (`\tuplet`, `\times`, nested), slurs, phrasing slurs, beams,
   articulations, dynamics, hairpins, fingerings, text scripts
 - `\clef`, `\key`, `\time`, `\partial`, `\tempo`, `\repeat` with
   `\alternative`, grace notes, simultaneous branches, line/page
   breaks, `\version`, line and block comments
 - ABC output (`print_abc`): unit length `L:1/4`, chords, ties, slurs,
-  `(p:q:r` tuplets, grace notes with explicit durations, fingerings,
-  inline key/metre/tempo fields; unrepresentable events are an
-  error, not silently dropped
+  `(p:q:r` tuplets (nested tuplets count as one slot of the outer
+  group; the ABC standard does not define nesting, so this is the
+  documented extension here), grace notes with explicit durations,
+  fingerings, inline key/metre/tempo fields; unrepresentable events
+  are an error, not silently dropped
 - ABC input (`parse_abc`): header and inline fields (metre, unit
   length with metre-based default, tempo, key with clef), key
   signature and within-bar accidental state resolved into pitch
-  alterations, chords, rests/spacers/multi-measure rests, ties,
-  slurs, tuplets, grace notes, decorations, dynamics/hairpins,
+  alterations, chords, rests/spacers/multi-measure rests (count in
+  whole notes) and the `y` spacing spacer, ties,
+  slurs, tuplets including nested, grace notes, decorations
+  (shorthand `~` roll, `H`/`L`/`M`/`O`/`P`/`S`/`T`/`u`/`v`, the
+  common non-standard `R` roll and `J` slide, and `!...!` names),
+  dynamics/hairpins,
   annotations, broken rhythm, bar lines, and volta repeats with
   endings (including implicit repeat starts). The last ending is
   bounded by the first ending's duration, as ABC gives it no
   explicit end marker. Header metadata other than metre, unit
   length, tempo, and key is read but not represented
 - MusicXML 4.0 output (`print_musicxml`): one part, measures split at
-  bar checks, integral divisions, tuplet time-modification, ties,
-  slurs, articulations with placement, dynamics, grace notes,
+  bar checks, integral divisions, tuplet time-modification carrying
+  the combined ratio with numbered bracket notation
+  (`tuplet-actual`/`tuplet-normal`) per nesting level, ties,
+  slurs, articulations with placement (segno/coda as direction
+  types, names without a dedicated element as
+  `other-articulation`), dynamics, grace notes,
   simultaneous branches as voices with backup, repeat count as
   `times`
 - MusicXML input (`parse_musicxml`): score-partwise, one part,
   divisions and tuplet time-modification resolved into nominal
-  durations, tie starts as tie flags, chord notes, grace notes,
+  durations, nested tuplets by bracket number and ratio (a
+  bracketless ratio change beyond the open levels infers a nested
+  level), tie starts as tie flags, chord notes, grace notes,
   voices with backup/forward as simultaneous branches, key/time/
-  clef attributes, dynamics/wedge/words/metronome directions,
-  notations, beams, repeat/ending barlines, implicit measures as
-  pickup length, and print breaks. Measures are separated by bar
-  checks unless an explicit barline or repeat marker separates them
+  clef attributes, dynamics/wedge/words/metronome directions
+  (words in a direction carrying a metronome in any of its
+  direction-type elements, or a sound tempo, are tempo text;
+  words alone are a text attachment), segno/coda and rehearsal
+  directions, notations including `other-*` names, beams,
+  repeat/ending barlines, implicit measures as
+  pickup length, and print breaks. Cue notes and unsupported
+  direction types (pedal, octave-shift, dashes, bracket, and the
+  rest) are errors, not silently dropped. Measures are separated
+  by bar checks unless an explicit barline or repeat marker
+  separates them
 - Round trips LilyPond -> ABC -> neutral, LilyPond -> MusicXML ->
   neutral, and both mutual paths are exact for the mapped subset
   and pinned by formal tests. Known losses outside that subset:
@@ -64,7 +83,14 @@ from ABC and MusicXML:
 
 Formal tests in `test/` take their expectations from the LilyPond
 Notation Reference, the ABC standard, and the MusicXML
-specification, not from implementation output.
+specification, not from implementation output. A deterministic
+fixed-seed generator (`test/property.rs`, no dependency) also
+builds neutral music inside the mutually representable subset and
+pins exact round trips through all three formats and both mutual
+paths. The articulation names `roll`, `slide`, `breath`, `snap`,
+and `invertedfermata` come from ABC/MusicXML and have no LilyPond
+script; canonical printing writes them literally so the neutral
+form round-trips, but they are not valid LilyPond scripts.
 
 ## Gate
 
@@ -83,7 +109,10 @@ Not yet defined, and deliberately not invented here:
 - Full conversion scope beyond the mapped subset above: multiple
   staves/parts/voices, lyrics, figured bass, chord symbols,
   transpose/chordmode/lyrics modes, explicit ABC key signatures,
-  ABC multi-voice layout, MusicXML score-timewise and opus
+  ABC multi-voice layout, MusicXML score-timewise and opus,
+  MusicXML cue notes (no cue flag in the neutral form), pedal /
+  octave-shift / dashes / bracket directions, ABC `U:` symbol
+  redefinition and symbol lines
 - Scheme embedding
 - `\header`, `\score`, and `\layout` semantics
 - Note-name languages other than the default (nederlands)

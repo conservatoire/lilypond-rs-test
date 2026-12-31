@@ -54,6 +54,11 @@ fn gcd64(mut a: u64, mut b: u64) -> u64 {
     if a == 0 { 1 } else { a }
 }
 
+// Tuplet bracket mark: (number, actual, normal). The number
+// distinguishes nested tuplets; actual/normal is this level's
+// ratio, while time-modification carries the combined ratio.
+type TupletMark = (u32, u32, u32);
+
 // One measure under construction.
 #[derive(Default)]
 struct Measure {
@@ -117,25 +122,25 @@ impl Xml {
         events: &[Event],
         scale: Scale,
         grace: Option<GraceKind>,
+        depth: u32,
     ) -> Result<(), ConversionError> {
-        for (index, event) in events.iter().enumerate() {
-            // Tuplet notation bounds are set by the caller through
-            // the event itself; here only plain sequencing.
-            let _ = index;
-            self.event(event, scale, grace, false, false)?;
+        for event in events {
+            self.event(event, scale, grace, depth, &[], &[])?;
         }
         Ok(())
     }
 
-    // Append one event. `tuplet_start`/`tuplet_stop` mark the first
-    // and last note-like event of a tuplet group.
+    // Append one event. `starts`/`stops` are tuplet bracket marks
+    // for the first/last note-like event of enclosing tuplet
+    // groups, forwarded through nesting to that event.
     fn event(
         &mut self,
         event: &Event,
         scale: Scale,
         grace: Option<GraceKind>,
-        tuplet_start: bool,
-        tuplet_stop: bool,
+        depth: u32,
+        starts: &[TupletMark],
+        stops: &[TupletMark],
     ) -> Result<(), ConversionError> {
         match event {
             Event::Note {
@@ -153,8 +158,8 @@ impl Xml {
                     *tie,
                     attachments,
                     false,
-                    tuplet_start,
-                    tuplet_stop,
+                    starts,
+                    stops,
                 )?;
                 self.push(item);
             }
@@ -174,8 +179,8 @@ impl Xml {
                         *tie || note.tie,
                         if index == 0 { attachments } else { &[] },
                         index > 0,
-                        tuplet_start && index == 0,
-                        tuplet_stop && index == 0,
+                        if index == 0 { starts } else { &[] },
+                        if index == 0 { stops } else { &[] },
                     )?;
                     self.push(item);
                 }
@@ -185,15 +190,7 @@ impl Xml {
                 attachments,
             } => {
                 self.directions(attachments);
-                let item = self.rest(
-                    *duration,
-                    scale,
-                    grace,
-                    attachments,
-                    "",
-                    tuplet_start,
-                    tuplet_stop,
-                )?;
+                let item = self.rest(*duration, scale, grace, attachments, "", starts, stops)?;
                 self.push(item);
             }
             Event::Spacer {
@@ -207,8 +204,8 @@ impl Xml {
                     grace,
                     attachments,
                     " print-object=\"no\"",
-                    tuplet_start,
-                    tuplet_stop,
+                    starts,
+                    stops,
                 )?;
                 self.push(item);
             }
@@ -311,7 +308,15 @@ impl Xml {
                             "<beat-unit-dot/>".repeat(dots)
                         ));
                 }
-                direction.push_str("</direction-type></direction>");
+                direction.push_str("</direction-type>");
+                if duration.is_none()
+                    && let Some(bpm) = bpm
+                {
+                    // Beat unit unknown: sound tempo is quarter
+                    // notes per minute by definition.
+                    direction.push_str(&format!("<sound tempo=\"{bpm}\"/>"));
+                }
+                direction.push_str("</direction>");
                 self.push(direction);
             }
             Event::Tuplet { num, den, events } => {
@@ -322,13 +327,29 @@ impl Xml {
                     .filter(|(_, e)| is_note_like(e))
                     .map(|(i, _)| i)
                     .collect();
+                // Bracket number is the nesting level, so nested
+                // tuplets are distinguishable from their parents.
+                let own = (depth + 1, *num, *den);
                 for (index, inner_event) in events.iter().enumerate() {
+                    // Starts run outermost first, stops innermost
+                    // first, as brackets open and close.
+                    let child_starts: Vec<TupletMark> = if note_like.first() == Some(&index) {
+                        starts.iter().copied().chain([own]).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let child_stops: Vec<TupletMark> = if note_like.last() == Some(&index) {
+                        [own].into_iter().chain(stops.iter().copied()).collect()
+                    } else {
+                        Vec::new()
+                    };
                     self.event(
                         inner_event,
                         inner,
                         grace,
-                        note_like.first() == Some(&index),
-                        note_like.last() == Some(&index),
+                        depth + 1,
+                        &child_starts,
+                        &child_stops,
                     )?;
                 }
             }
@@ -343,7 +364,7 @@ impl Xml {
                         "<barline location=\"left\"><bar-style>heavy-light</bar-style><repeat direction=\"forward\"/></barline>"
                             .to_string(),
                     );
-                    self.events(events, scale, grace)?;
+                    self.events(events, scale, grace, depth)?;
                     if alternatives.is_empty() {
                         let times = if *count != 2 {
                             format!(" times=\"{count}\"")
@@ -360,7 +381,7 @@ impl Xml {
                                 "<barline location=\"left\"><ending number=\"{}\" type=\"start\"/></barline>",
                                 index + 1
                             ));
-                            self.events(alternative, scale, grace)?;
+                            self.events(alternative, scale, grace, depth)?;
                             let repeat = if index + 1 < alternatives.len() {
                                 "<repeat direction=\"backward\"/>"
                             } else {
@@ -379,7 +400,7 @@ impl Xml {
                         return Err(Self::error("unfold repeat count too large"));
                     }
                     for _ in 0..*count {
-                        self.events(events, scale, grace)?;
+                        self.events(events, scale, grace, depth)?;
                     }
                 }
                 RepeatKind::Percent | RepeatKind::Tremolo => {
@@ -389,10 +410,10 @@ impl Xml {
                 }
             },
             Event::Grace { kind, events } => {
-                self.events(events, scale, Some(*kind))?;
+                self.events(events, scale, Some(*kind), depth)?;
             }
             Event::Simultaneous(branches) => {
-                self.simultaneous(branches, scale)?;
+                self.simultaneous(branches, scale, depth)?;
             }
             Event::LineBreak => {
                 self.push("<print new-system=\"yes\"/>".to_string());
@@ -410,6 +431,7 @@ impl Xml {
         &mut self,
         branches: &[Vec<Event>],
         scale: Scale,
+        depth: u32,
     ) -> Result<(), ConversionError> {
         for branch in branches {
             if branch.iter().any(contains_measure_structure) {
@@ -430,7 +452,7 @@ impl Xml {
                 self.slurs = saved_slurs.clone();
                 self.beam_active = false;
             }
-            self.events(branch, scale, None)?;
+            self.events(branch, scale, None, depth)?;
         }
         self.voice = saved_voice;
         Ok(())
@@ -441,8 +463,21 @@ impl Xml {
         for attachment in attachments {
             let item = match attachment {
                 Attachment::Dynamic(name) => Some(format!(
-                    "<direction placement=\"below\"><direction-type><dynamics><{name}/></dynamics></direction-type></direction>"
+                    "<direction placement=\"below\"><direction-type><dynamics>{}</dynamics></direction-type></direction>",
+                    match name.as_str() {
+                        "pppppp" | "ppppp" | "pppp" | "ppp" | "pp" | "p" | "mp" | "mf"
+                        | "f" | "ff" | "fff" | "ffff" | "fffff" | "ffffff" | "sf" | "sfp"
+                        | "sfpp" | "fp" | "rf" | "rfz" | "sfz" | "sffz" | "fz" | "n" | "pf"
+                        | "sfzp" => format!("<{name}/>"),
+                        _ => format!("<other-dynamics>{}</other-dynamics>", escape_xml(name)),
+                    }
                 )),
+                // Segno and coda are direction types, not notations.
+                Attachment::Articulation { name, .. } if name == "segno" || name == "coda" => {
+                    Some(format!(
+                        "<direction placement=\"above\"><direction-type><{name}/></direction-type></direction>"
+                    ))
+                }
                 Attachment::CrescendoStart => Some(
                     "<direction placement=\"below\"><direction-type><wedge type=\"crescendo\"/></direction-type></direction>"
                         .to_string(),
@@ -484,8 +519,8 @@ impl Xml {
         tie: bool,
         attachments: &[Attachment],
         chord: bool,
-        tuplet_start: bool,
-        tuplet_stop: bool,
+        starts: &[TupletMark],
+        stops: &[TupletMark],
     ) -> Result<String, ConversionError> {
         let pitch = pitch.unwrap();
         if pitch.alter.abs() > 2 {
@@ -571,7 +606,7 @@ impl Xml {
         } else if self.beam_active && !chord {
             out.push_str("<beam number=\"1\">continue</beam>");
         }
-        out.push_str(&self.notations(attachments, tie_stop, tie, tuplet_start, tuplet_stop));
+        out.push_str(&self.notations(attachments, tie_stop, tie, starts, stops));
         out.push_str("</note>");
         Ok(out)
     }
@@ -585,8 +620,8 @@ impl Xml {
         grace: Option<GraceKind>,
         attachments: &[Attachment],
         note_attrs: &str,
-        tuplet_start: bool,
-        tuplet_stop: bool,
+        starts: &[TupletMark],
+        stops: &[TupletMark],
     ) -> Result<String, ConversionError> {
         let mut out = format!("<note{note_attrs}>");
         if grace.is_some() {
@@ -610,7 +645,7 @@ impl Xml {
                 scale.den, scale.num
             ));
         }
-        out.push_str(&self.notations(attachments, false, false, tuplet_start, tuplet_stop));
+        out.push_str(&self.notations(attachments, false, false, starts, stops));
         out.push_str("</note>");
         Ok(out)
     }
@@ -622,8 +657,8 @@ impl Xml {
         attachments: &[Attachment],
         tie_stop: bool,
         tie_start: bool,
-        tuplet_start: bool,
-        tuplet_stop: bool,
+        starts: &[TupletMark],
+        stops: &[TupletMark],
     ) -> String {
         let mut parts: Vec<String> = Vec::new();
         if tie_stop {
@@ -647,11 +682,13 @@ impl Xml {
                 _ => {}
             }
         }
-        if tuplet_start {
-            parts.push("<tuplet type=\"start\"/>".to_string());
+        for (number, actual, normal) in starts {
+            parts.push(format!(
+                "<tuplet type=\"start\" number=\"{number}\"><tuplet-actual><tuplet-number>{actual}</tuplet-number></tuplet-actual><tuplet-normal><tuplet-number>{normal}</tuplet-number></tuplet-normal></tuplet>"
+            ));
         }
-        if tuplet_stop {
-            parts.push("<tuplet type=\"stop\"/>".to_string());
+        for (number, _, _) in stops {
+            parts.push(format!("<tuplet type=\"stop\" number=\"{number}\"/>"));
         }
         let mut articulations = String::new();
         let mut ornaments = String::new();
@@ -691,6 +728,7 @@ impl Xml {
                         _ => {}
                     }
                     match name.as_str() {
+                        "breath" => articulations.push_str("<breath-mark/>"),
                         "staccato" => articulations.push_str("<staccato/>"),
                         "staccatissimo" => articulations.push_str("<staccatissimo/>"),
                         "accent" => articulations.push_str("<accent/>"),
@@ -700,6 +738,10 @@ impl Xml {
                         "fermata" | "shortfermata" | "longfermata" | "verylongfermata" => {
                             parts.push(format!("<fermata{placement}/>"));
                         }
+                        "invertedfermata" => {
+                            parts.push(format!("<fermata{placement}>inverted</fermata>"));
+                        }
+                        "arpeggio" => parts.push("<arpeggiate/>".to_string()),
                         "trill" => ornaments.push_str("<trill-mark/>"),
                         "mordent" | "upmordent" => ornaments.push_str("<mordent/>"),
                         "prall" | "upprall" => ornaments.push_str("<inverted-mordent/>"),
@@ -710,10 +752,18 @@ impl Xml {
                         "open" => technical.push_str("<open-string/>"),
                         "stopped" => technical.push_str("<stopped/>"),
                         "harmonic" | "flageolet" => technical.push_str("<harmonic/>"),
+                        "snap" => technical.push_str("<snap-pizzicato/>"),
                         "thumb" => technical.push_str("<thumb-position/>"),
                         "heel" | "lheel" | "rheel" => technical.push_str("<heel/>"),
                         "toe" | "ltoe" | "rtoe" => technical.push_str("<toe/>"),
-                        _ => {}
+                        // Segno/coda went out as directions above.
+                        "segno" | "coda" => {}
+                        // No dedicated element: other-articulation
+                        // carries the name rather than dropping it.
+                        other => articulations.push_str(&format!(
+                            "<other-articulation>{}</other-articulation>",
+                            escape_xml(other)
+                        )),
                     }
                 }
                 Attachment::Fingering(digit) => {
@@ -754,6 +804,7 @@ fn is_note_like(event: &Event) -> bool {
             | Event::Rest { .. }
             | Event::Spacer { .. }
             | Event::MultiMeasureRest { .. }
+            | Event::Tuplet { .. }
     )
 }
 
@@ -942,7 +993,7 @@ pub fn print_musicxml(music: &Music) -> Result<String, ConversionError> {
     xml.push(format!(
         "<attributes><divisions>{divisions}</divisions></attributes>"
     ));
-    xml.events(&music.events, Scale::one(), None)?;
+    xml.events(&music.events, Scale::one(), None, 0)?;
     // A final bar check leaves a trailing empty measure; mark it
     // as a regular barline on the last real measure instead.
     if xml.measures.len() > 1

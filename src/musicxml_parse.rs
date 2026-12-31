@@ -298,15 +298,45 @@ fn decode_entities(text: &str) -> String {
     out
 }
 
+// Tuplet bracket start: (number, bracket ratio if given).
+type TupletStart = (Option<u32>, Option<(u32, u32)>);
+
+// One open tuplet level.
+struct OpenTuplet {
+    number: Option<u32>,
+    num: u32,
+    den: u32,
+    collected: Vec<Event>,
+    // Explicit bracket bounds, versus inferred from ratio alone.
+    explicit: bool,
+}
+
 // One parsed note element before emission.
 struct ParsedNote {
     event: Event,
     chord: bool,
     grace: Option<GraceKind>,
     voice: String,
-    tuplet_start: bool,
-    tuplet_stop: bool,
+    tuplet_starts: Vec<TupletStart>,
+    tuplet_stops: Vec<Option<u32>>,
+    // Combined time-modification ratio over all open levels.
     ratio: Option<(u32, u32)>,
+}
+
+// Greatest common divisor.
+fn gcd64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    if a == 0 { 1 } else { a }
+}
+
+// Reduced ratio from numerator and denominator.
+fn reduce_ratio(num: u64, den: u64) -> (u32, u32) {
+    let g = gcd64(num, den);
+    ((num / g) as u32, (den / g) as u32)
 }
 
 // MusicXML interpretation state.
@@ -318,8 +348,8 @@ struct Interpreter {
     current_voice: String,
     pending: Vec<Attachment>,
     grace: Option<(GraceKind, Vec<Event>)>,
-    // Open tuplet: (actual, normal, collected, explicit bounds).
-    tuplet: Option<(u32, u32, Vec<Event>, bool)>,
+    // Open tuplet levels, innermost last.
+    tuplets: Vec<OpenTuplet>,
     multiple_rest: Option<u32>,
 }
 
@@ -348,24 +378,52 @@ impl Interpreter {
             && !events.is_empty()
         {
             let event = Event::Grace { kind, events };
-            if let Some((_, _, collected, _)) = &mut self.tuplet {
-                collected.push(event);
-            } else {
-                self.emit(event);
+            match self.tuplets.last_mut() {
+                Some(open) => open.collected.push(event),
+                None => self.emit(event),
             }
         }
     }
 
-    // Flush an open tuplet.
-    fn flush_tuplet(&mut self) {
-        if let Some((num, den, collected, _)) = self.tuplet.take()
-            && !collected.is_empty()
+    // Combined actual/normal ratio of all open tuplet levels.
+    fn tuplet_product(&self) -> (u32, u32) {
+        let mut num = 1u64;
+        let mut den = 1u64;
+        for open in &self.tuplets {
+            num *= u64::from(open.num);
+            den *= u64::from(open.den);
+            let g = gcd64(num, den);
+            num /= g;
+            den /= g;
+        }
+        (num as u32, den as u32)
+    }
+
+    // Place an event in the innermost tuplet, or the measure.
+    fn place(&mut self, event: Event) {
+        match self.tuplets.last_mut() {
+            Some(open) => open.collected.push(event),
+            None => self.emit(event),
+        }
+    }
+
+    // Close the innermost tuplet level into its parent.
+    fn close_tuplet(&mut self) {
+        if let Some(open) = self.tuplets.pop()
+            && !open.collected.is_empty()
         {
-            self.emit(Event::Tuplet {
-                num,
-                den,
-                events: collected,
+            self.place(Event::Tuplet {
+                num: open.num,
+                den: open.den,
+                events: open.collected,
             });
+        }
+    }
+
+    // Flush all open tuplet levels, innermost first.
+    fn flush_tuplet(&mut self) {
+        while !self.tuplets.is_empty() {
+            self.close_tuplet();
         }
     }
 
@@ -398,10 +456,10 @@ impl Interpreter {
         {
             return Some(event);
         }
-        if let Some((_, _, collected, _)) = &mut self.tuplet
-            && let Some(event) = collected.last_mut()
-        {
-            return Some(event);
+        for open in self.tuplets.iter_mut().rev() {
+            if let Some(event) = open.collected.last_mut() {
+                return Some(event);
+            }
         }
         self.measure
             .iter_mut()
@@ -437,39 +495,146 @@ impl Interpreter {
             return self.merge_chord(event);
         }
         self.take_pending(&mut event);
-        // Tuplet collection.
-        let ratio = parsed.ratio.filter(|(actual, normal)| actual != normal);
-        if parsed.tuplet_start {
-            let Some((actual, normal)) = ratio else {
-                return Err(Self::error("tuplet notation without time-modification"));
-            };
-            self.flush_tuplet();
-            self.tuplet = Some((actual, normal, vec![event], true));
-            if parsed.tuplet_stop {
-                self.flush_tuplet();
-            }
-            return Ok(());
-        }
-        if let Some((actual, normal, collected, explicit)) = &mut self.tuplet {
-            if *explicit || ratio == Some((*actual, *normal)) {
-                collected.push(event);
-                if parsed.tuplet_stop {
+        // Tuplet collection over the open-level stack.
+        let ratio = parsed
+            .ratio
+            .filter(|(actual, normal)| actual != normal)
+            .map(|(actual, normal)| {
+                let g = gcd64(u64::from(actual), u64::from(normal)) as u32;
+                (actual / g, normal / g)
+            });
+        if !parsed.tuplet_starts.is_empty() {
+            for (index, (number, bracket)) in parsed.tuplet_starts.iter().enumerate() {
+                // A start reusing an open level's number ends that
+                // level first: sequential tuplets share a number,
+                // nested tuplets carry distinct numbers.
+                if let Some(number) = number
+                    && let Some(position) = self
+                        .tuplets
+                        .iter()
+                        .position(|open| open.number == Some(*number))
+                {
+                    while self.tuplets.len() > position {
+                        self.close_tuplet();
+                    }
+                }
+                // An unnumbered start that does not nest by ratio
+                // ends the open tuplet, as in single-level files.
+                if number.is_none()
+                    && !self.tuplets.is_empty()
+                    && bracket.is_none_or(|(num, den)| {
+                        let product = self.tuplet_product();
+                        ratio
+                            != Some(reduce_ratio(
+                                u64::from(product.0) * u64::from(num),
+                                u64::from(product.1) * u64::from(den),
+                            ))
+                    })
+                {
                     self.flush_tuplet();
                 }
-                return Ok(());
+                let (num, den) = match bracket {
+                    Some(ratio) => *ratio,
+                    None => {
+                        // Derive this level from the combined
+                        // time-modification over the levels below.
+                        let product = self.tuplet_product();
+                        let Some(combined) = ratio else {
+                            return Err(Self::error("tuplet notation without time-modification"));
+                        };
+                        if index + 1 != parsed.tuplet_starts.len() {
+                            return Err(Self::error(
+                                "nested tuplet notation without bracket ratio",
+                            ));
+                        }
+                        reduce_ratio(
+                            u64::from(combined.0) * u64::from(product.1),
+                            u64::from(combined.1) * u64::from(product.0),
+                        )
+                    }
+                };
+                if num == 0 || den == 0 {
+                    return Err(Self::error("invalid tuplet ratio"));
+                }
+                self.tuplets.push(OpenTuplet {
+                    number: *number,
+                    num,
+                    den,
+                    collected: Vec::new(),
+                    explicit: true,
+                });
             }
-            self.flush_tuplet();
-        }
-        if let Some((actual, normal)) = ratio {
-            // Time-modification without tuplet notation groups
-            // consecutive notes of the same ratio.
-            self.tuplet = Some((actual, normal, vec![event], false));
-            if parsed.tuplet_stop {
-                self.flush_tuplet();
+        } else {
+            // A combined ratio beyond the open levels infers a
+            // nested level without bracket notation, when the
+            // extra factor is a tuplet ratio proper (more notes
+            // in the time of fewer). Any other ratio change
+            // closes inferred levels first, so sequential
+            // bracketless tuplets stay sequential.
+            let deeper = ratio.and_then(|combined| {
+                let product = self.tuplet_product();
+                if combined == product {
+                    return None;
+                }
+                let (num, den) = reduce_ratio(
+                    u64::from(combined.0) * u64::from(product.1),
+                    u64::from(combined.1) * u64::from(product.0),
+                );
+                (num > den && den > 1).then_some((num, den))
+            });
+            if deeper.is_none() {
+                while self.tuplets.last().is_some_and(|open| !open.explicit)
+                    && ratio != Some(self.tuplet_product())
+                {
+                    self.close_tuplet();
+                }
             }
-            return Ok(());
+            match ratio {
+                Some(combined) if combined != self.tuplet_product() => {
+                    let (num, den) = match deeper {
+                        Some(level) => level,
+                        None => {
+                            // Ratio unrelated to the open explicit
+                            // levels: they ended without a stop.
+                            self.flush_tuplet();
+                            combined
+                        }
+                    };
+                    self.tuplets.push(OpenTuplet {
+                        number: None,
+                        num,
+                        den,
+                        collected: Vec::new(),
+                        explicit: false,
+                    });
+                }
+                _ => {}
+            }
         }
-        self.emit(event);
+        self.place(event);
+        // Bracket stops close levels innermost first.
+        for stop in &parsed.tuplet_stops {
+            match stop {
+                Some(number) => {
+                    let Some(position) = self
+                        .tuplets
+                        .iter()
+                        .rposition(|open| open.number == Some(*number))
+                    else {
+                        return Err(Self::error("tuplet stop without matching start"));
+                    };
+                    while self.tuplets.len() > position {
+                        self.close_tuplet();
+                    }
+                }
+                None => {
+                    if self.tuplets.is_empty() {
+                        return Err(Self::error("tuplet stop without matching start"));
+                    }
+                    self.close_tuplet();
+                }
+            }
+        }
         Ok(())
     }
 
@@ -647,39 +812,49 @@ impl Interpreter {
         Ok(())
     }
 
-    // Direction element: dynamics, wedge, words, metronome.
+    // Direction element: dynamics, wedge, words, metronome,
+    // segno/coda, rehearsal. Words in a direction that also
+    // carries a metronome (in any of its direction-type elements)
+    // or a sound tempo are tempo text, not a text attachment;
+    // words alone are a text attachment on the next note.
     fn direction(&mut self, node: &Node) -> Result<(), ParseError> {
         let placement = node.attr("placement");
+        let text_direction = match placement {
+            Some("below") => Direction::Down,
+            Some("above") => Direction::Up,
+            _ => Direction::Neutral,
+        };
+        // Items in encounter order; words stay undecided until the
+        // whole direction is scanned for a metronome.
+        enum Item {
+            Attach(Attachment),
+            Words(String),
+        }
+        let mut items: Vec<Item> = Vec::new();
+        let mut metronome: Option<(Duration, u32)> = None;
         for direction_type in node.children_named("direction-type") {
             for child in &direction_type.children {
                 match child.name.as_str() {
                     "dynamics" => {
                         for dynamic in &child.children {
-                            self.pending.push(Attachment::Dynamic(dynamic.name.clone()));
-                        }
-                    }
-                    "wedge" => match child.attr("type") {
-                        Some("crescendo") => self.pending.push(Attachment::CrescendoStart),
-                        Some("diminuendo") => self.pending.push(Attachment::DecrescendoStart),
-                        Some("stop") => self.pending.push(Attachment::HairpinEnd),
-                        _ => return Err(Self::error("unsupported wedge type")),
-                    },
-                    "words" => {
-                        // Words beside a metronome in the same
-                        // direction are tempo text, handled below.
-                        if direction_type.child("metronome").is_none() {
-                            let direction = match placement {
-                                Some("below") => Direction::Down,
-                                Some("above") => Direction::Up,
-                                _ => Direction::Neutral,
+                            let name = if dynamic.name == "other-dynamics" {
+                                dynamic.text.trim().to_string()
+                            } else {
+                                dynamic.name.clone()
                             };
-                            self.pending.push(Attachment::Text {
-                                direction,
-                                text: child.text.trim().to_string(),
-                            });
+                            items.push(Item::Attach(Attachment::Dynamic(name)));
                         }
                     }
+                    "wedge" => items.push(Item::Attach(match child.attr("type") {
+                        Some("crescendo") => Attachment::CrescendoStart,
+                        Some("diminuendo") => Attachment::DecrescendoStart,
+                        Some("stop") => Attachment::HairpinEnd,
+                        _ => return Err(Self::error("unsupported wedge type")),
+                    })),
+                    "words" => items.push(Item::Words(child.text.trim().to_string())),
                     "metronome" => {
+                        // Metronome-note form (note relations) has
+                        // no beat unit; it is undefined here.
                         let beat_unit = child
                             .child_text("beat-unit")
                             .ok_or_else(|| Self::error("metronome without beat-unit"))?;
@@ -690,22 +865,66 @@ impl Interpreter {
                             .child_text("per-minute")
                             .and_then(|text| text.parse().ok())
                             .ok_or_else(|| Self::error("metronome without per-minute"))?;
-                        let text = direction_type.child_text("words");
-                        self.emit_context(Event::Tempo {
-                            text,
-                            duration: Some(duration),
-                            bpm: Some(bpm),
-                        });
+                        metronome = Some((duration, bpm));
                     }
-                    "rehearsal" | "segno" | "coda" => {
-                        self.pending.push(Attachment::Articulation {
-                            name: child.name.clone(),
-                            direction: Direction::Neutral,
-                        });
+                    "segno" | "coda" => items.push(Item::Attach(Attachment::Articulation {
+                        name: child.name.clone(),
+                        direction: Direction::Neutral,
+                    })),
+                    "rehearsal" => items.push(Item::Attach(Attachment::Text {
+                        direction: text_direction,
+                        text: child.text.trim().to_string(),
+                    })),
+                    other => {
+                        return Err(Self::error(&format!(
+                            "unsupported direction type {other} is undefined"
+                        )));
                     }
-                    _ => {}
                 }
             }
+        }
+        // Sound tempo without a metronome still makes the words
+        // tempo text; its beat unit is the quarter note.
+        let sound_bpm = match node.child("sound").and_then(|sound| sound.attr("tempo")) {
+            Some(tempo) => {
+                let value: f64 = tempo
+                    .parse()
+                    .map_err(|_| Self::error("invalid sound tempo"))?;
+                if value.fract() != 0.0 || value <= 0.0 {
+                    return Err(Self::error("non-integral sound tempo is undefined"));
+                }
+                Some(value as u32)
+            }
+            None => None,
+        };
+        let is_tempo = metronome.is_some() || sound_bpm.is_some();
+        let mut words: Vec<String> = Vec::new();
+        for item in items {
+            match item {
+                Item::Attach(attachment) => self.pending.push(attachment),
+                Item::Words(text) => {
+                    if is_tempo {
+                        words.push(text);
+                    } else {
+                        self.pending.push(Attachment::Text {
+                            direction: text_direction,
+                            text,
+                        });
+                    }
+                }
+            }
+        }
+        if is_tempo {
+            let text = (!words.is_empty()).then(|| words.join(" "));
+            let (duration, bpm) = match metronome {
+                Some((duration, bpm)) => (Some(duration), Some(bpm)),
+                None => (None, sound_bpm),
+            };
+            self.emit_context(Event::Tempo {
+                text,
+                duration,
+                bpm,
+            });
         }
         Ok(())
     }
@@ -777,8 +996,8 @@ impl Interpreter {
     fn notations(
         node: &Node,
         attachments: &mut Vec<Attachment>,
-        tuplet_start: &mut bool,
-        tuplet_stop: &mut bool,
+        tuplet_starts: &mut Vec<TupletStart>,
+        tuplet_stops: &mut Vec<Option<u32>>,
     ) -> Result<(), ParseError> {
         for child in &node.children {
             match child.name.as_str() {
@@ -788,26 +1007,57 @@ impl Interpreter {
                     Some("stop") => attachments.push(Attachment::SlurEnd),
                     _ => {}
                 },
-                "tuplet" => match child.attr("type") {
-                    Some("start") => *tuplet_start = true,
-                    Some("stop") => *tuplet_stop = true,
-                    _ => {}
-                },
+                "tuplet" => {
+                    let number = child
+                        .attr("number")
+                        .and_then(|number| number.parse::<u32>().ok());
+                    match child.attr("type") {
+                        Some("start") => {
+                            // Bracket ratio from tuplet-actual and
+                            // tuplet-normal, when both are given.
+                            let actual = child
+                                .child("tuplet-actual")
+                                .and_then(|actual| actual.child_int("tuplet-number"));
+                            let normal = child
+                                .child("tuplet-normal")
+                                .and_then(|normal| normal.child_int("tuplet-number"));
+                            let bracket = match (actual, normal) {
+                                (Some(actual), Some(normal)) if actual > 0 && normal > 0 => {
+                                    Some((actual as u32, normal as u32))
+                                }
+                                _ => None,
+                            };
+                            tuplet_starts.push((number, bracket));
+                        }
+                        Some("stop") => tuplet_stops.push(number),
+                        _ => {}
+                    }
+                }
                 "fermata" => attachments.push(Attachment::Articulation {
-                    name: "fermata".to_string(),
+                    name: if child.text.trim() == "inverted" {
+                        "invertedfermata".to_string()
+                    } else {
+                        "fermata".to_string()
+                    },
+                    direction: placement_direction(child.attr("placement")),
+                }),
+                "arpeggiate" => attachments.push(Attachment::Articulation {
+                    name: "arpeggio".to_string(),
                     direction: placement_direction(child.attr("placement")),
                 }),
                 "articulations" => {
                     let direction = placement_direction(child.attr("placement"));
                     for articulation in &child.children {
                         let name = match articulation.name.as_str() {
-                            "staccato" => "staccato",
-                            "staccatissimo" => "staccatissimo",
-                            "accent" => "accent",
-                            "tenuto" => "tenuto",
-                            "strong-accent" => "marcato",
-                            "detached-legato" => "portato",
-                            "spiccato" => "staccato",
+                            "breath-mark" => "breath".to_string(),
+                            "other-articulation" => articulation.text.trim().to_string(),
+                            "staccato" => "staccato".to_string(),
+                            "staccatissimo" => "staccatissimo".to_string(),
+                            "accent" => "accent".to_string(),
+                            "tenuto" => "tenuto".to_string(),
+                            "strong-accent" => "marcato".to_string(),
+                            "detached-legato" => "portato".to_string(),
+                            "spiccato" => "staccato".to_string(),
                             _ => {
                                 return Err(Self::error(&format!(
                                     "unsupported articulation {}",
@@ -815,21 +1065,19 @@ impl Interpreter {
                                 )));
                             }
                         };
-                        attachments.push(Attachment::Articulation {
-                            name: name.to_string(),
-                            direction,
-                        });
+                        attachments.push(Attachment::Articulation { name, direction });
                     }
                 }
                 "ornaments" => {
                     let direction = placement_direction(child.attr("placement"));
                     for ornament in &child.children {
                         let name = match ornament.name.as_str() {
-                            "trill-mark" => "trill",
-                            "mordent" => "mordent",
-                            "inverted-mordent" => "prall",
-                            "turn" => "turn",
-                            "inverted-turn" => "reverseturn",
+                            "other-ornament" => ornament.text.trim().to_string(),
+                            "trill-mark" => "trill".to_string(),
+                            "mordent" => "mordent".to_string(),
+                            "inverted-mordent" => "prall".to_string(),
+                            "turn" => "turn".to_string(),
+                            "inverted-turn" => "reverseturn".to_string(),
                             "wavy-line" => continue,
                             _ => {
                                 return Err(Self::error(&format!(
@@ -838,10 +1086,7 @@ impl Interpreter {
                                 )));
                             }
                         };
-                        attachments.push(Attachment::Articulation {
-                            name: name.to_string(),
-                            direction,
-                        });
+                        attachments.push(Attachment::Articulation { name, direction });
                     }
                 }
                 "technical" => {
@@ -856,13 +1101,20 @@ impl Interpreter {
                                     .map_err(|_| Self::error("invalid fingering"))?;
                                 attachments.push(Attachment::Fingering(digit));
                             }
+                            "other-technical" => {
+                                attachments.push(Attachment::Articulation {
+                                    name: technical.text.trim().to_string(),
+                                    direction,
+                                });
+                            }
                             "up-bow" | "down-bow" | "open-string" | "thumb-position" | "heel"
-                            | "toe" | "harmonic" | "stopped" => {
+                            | "toe" | "harmonic" | "stopped" | "snap-pizzicato" => {
                                 let name = match technical.name.as_str() {
                                     "up-bow" => "upbow",
                                     "down-bow" => "downbow",
                                     "open-string" => "open",
                                     "thumb-position" => "thumb",
+                                    "snap-pizzicato" => "snap",
                                     other => other,
                                 };
                                 attachments.push(Attachment::Articulation {
@@ -879,7 +1131,7 @@ impl Interpreter {
                         }
                     }
                 }
-                "glissando" | "slide" | "arpeggiate" | "non-arpeggiate" => {
+                "glissando" | "slide" | "non-arpeggiate" => {
                     return Err(Self::error("glissando/arpeggio notation is undefined"));
                 }
                 _ => {}
@@ -892,6 +1144,12 @@ impl Interpreter {
     fn note(&mut self, node: &Node) -> Result<(), ParseError> {
         if node.child("lyric").is_some() {
             return Err(Self::error("MusicXML lyrics are undefined"));
+        }
+        if node.child("cue").is_some() {
+            // Cue notes sound in another part; the neutral form
+            // has no cue flag, so they are not silently read as
+            // ordinary notes.
+            return Err(Self::error("MusicXML cue notes are undefined"));
         }
         if let Some(staff) = node.child_int("staff")
             && staff != 1
@@ -952,14 +1210,14 @@ impl Interpreter {
                     && node.child("tie").is_none()
             });
         let mut attachments = Vec::new();
-        let mut tuplet_start = false;
-        let mut tuplet_stop = false;
+        let mut tuplet_starts = Vec::new();
+        let mut tuplet_stops = Vec::new();
         for notations in node.children_named("notations") {
             Self::notations(
                 notations,
                 &mut attachments,
-                &mut tuplet_start,
-                &mut tuplet_stop,
+                &mut tuplet_starts,
+                &mut tuplet_stops,
             )?;
         }
         for beam in node.children_named("beam") {
@@ -1025,8 +1283,8 @@ impl Interpreter {
             chord,
             grace,
             voice,
-            tuplet_start,
-            tuplet_stop,
+            tuplet_starts,
+            tuplet_stops,
             ratio,
         })
     }
@@ -1269,7 +1527,7 @@ pub fn parse_musicxml(source: &str) -> Result<Music, ParseError> {
         current_voice: "1".to_string(),
         pending: Vec::new(),
         grace: None,
-        tuplet: None,
+        tuplets: Vec::new(),
         multiple_rest: None,
     };
     let measures: Vec<&Node> = parts[0].children_named("measure").collect();

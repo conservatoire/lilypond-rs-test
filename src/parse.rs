@@ -46,6 +46,10 @@ struct Parser<'a> {
 // Named articulations and ornaments accepted after a note.
 const ARTICULATIONS: &[&str] = &[
     "accent",
+    "arpeggio",
+    // ABC-origin ornament names with no LilyPond script; kept as
+    // neutral articulation names so canonical printing round-trips.
+    "breath",
     "coda",
     "downbow",
     "espressivo",
@@ -53,6 +57,7 @@ const ARTICULATIONS: &[&str] = &[
     "flageolet",
     "halfopen",
     "harmonic",
+    "invertedfermata",
     "heel",
     "lheel",
     "longfermata",
@@ -67,10 +72,13 @@ const ARTICULATIONS: &[&str] = &[
     "prallprall",
     "prallup",
     "reverseturn",
+    "roll",
     "rheel",
     "rtoe",
     "segno",
     "shortfermata",
+    "slide",
+    "snap",
     "staccatissimo",
     "staccato",
     "stopped",
