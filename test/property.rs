@@ -380,12 +380,13 @@ fn featured_note(rng: &mut Rng, attachments: Vec<Attachment>) -> Event {
 // One extended feature per case, rotating by seed: simultaneous
 // branches, beams, phrasing slurs, directed articulations, bar
 // line kinds, partial, extended trill, breaks, sustain pedal,
-// octave shift. Some features are exact in only two formats;
+// octave shift, dashes/bracket spans. Some features are exact
+// in only two formats;
 // the known losses are pinned below.
 fn generate_extended(seed: u64) -> Music {
     let mut rng = Rng(seed | 1);
     let plain = |rng: &mut Rng| featured_note(rng, Vec::new());
-    let events = match seed % 10 {
+    let events = match seed % 11 {
         0 => vec![
             Event::Simultaneous(vec![
                 vec![plain(&mut rng), plain(&mut rng)],
@@ -426,7 +427,7 @@ fn generate_extended(seed: u64) -> Music {
         ],
         4 => vec![
             plain(&mut rng),
-            Event::BarLine(["||", "|.", ".|", "|"][(seed / 10 % 4) as usize].to_string()),
+            Event::BarLine(["||", "|.", ".|", "|"][(seed / 11 % 4) as usize].to_string()),
             plain(&mut rng),
         ],
         5 => vec![
@@ -446,7 +447,7 @@ fn generate_extended(seed: u64) -> Music {
         ],
         7 => vec![
             plain(&mut rng),
-            if seed % 20 < 10 {
+            if seed % 22 < 11 {
                 Event::LineBreak
             } else {
                 Event::PageBreak
@@ -460,11 +461,42 @@ fn generate_extended(seed: u64) -> Music {
             Event::BarCheck,
             plain(&mut rng),
         ],
-        _ => vec![
+        9 => vec![
             Event::Ottava(*rng.pick(&[1, -1, 2, -2])),
             plain(&mut rng),
             plain(&mut rng),
             Event::Ottava(0),
+            Event::BarCheck,
+            plain(&mut rng),
+        ],
+        _ => vec![
+            featured_note(
+                &mut rng,
+                vec![
+                    Attachment::DashesStart {
+                        number: Some(1 + (seed % 3) as u32),
+                    },
+                    Attachment::BracketStart {
+                        number: None,
+                        line_end: Some(
+                            ["up", "down", "both", "arrow"][(seed % 4) as usize].to_string(),
+                        ),
+                    },
+                ],
+            ),
+            plain(&mut rng),
+            featured_note(
+                &mut rng,
+                vec![
+                    Attachment::DashesEnd {
+                        number: Some(1 + (seed % 3) as u32),
+                    },
+                    Attachment::BracketEnd {
+                        number: None,
+                        line_end: None,
+                    },
+                ],
+            ),
             Event::BarCheck,
             plain(&mut rng),
         ],
@@ -530,10 +562,10 @@ fn expected_after(music: &Music, abc: bool) -> Music {
 #[test]
 // Extended features round-trip exactly in LilyPond, and in ABC
 // and MusicXML up to the documented known losses. Simultaneous
-// branches, pedal, and ottava are ABC conversion errors, not
-// silent drops.
+// branches, pedal, ottava, and dashes/bracket spans are ABC
+// conversion errors, not silent drops.
 fn extended_round_trips() {
-    for seed in 1..=200u64 {
+    for seed in 1..=220u64 {
         let music = generate_extended(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
         let lily = print_music(&music);
         assert_eq!(
@@ -549,8 +581,8 @@ fn extended_round_trips() {
         );
         // Feature rotation uses the hashed seed given to the
         // generator, not the loop seed.
-        let feature = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % 10;
-        if matches!(feature, 0 | 8 | 9) {
+        let feature = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % 11;
+        if matches!(feature, 0 | 8 | 9 | 10) {
             assert!(
                 print_abc(&music).is_err(),
                 "seed {seed}, abc unrepresentable"

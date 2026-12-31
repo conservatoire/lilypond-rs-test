@@ -119,9 +119,10 @@ pins exact round trips through all three formats and both mutual
 paths (240 cases), plus extended features (simultaneous
 branches, beams, phrasing slurs, directed articulations, bar
 line kinds, partial, extended trill, breaks, sustain pedal,
-octave shift; 200 cases) exact in LilyPond and exact up to
-the known losses above in ABC and MusicXML (simultaneous
-branches, pedal, and ottava are ABC conversion errors), plus
+octave shift, dashes/bracket spans; 220 cases) exact in
+LilyPond and exact up to the known losses above in ABC and
+MusicXML (simultaneous branches, pedal, ottava, and spans
+are ABC conversion errors), plus
 generated ABC symbol-line alignment against independently
 built neutral music (120 cases). The articulation names `roll`, `slide`, `breath`, `snap`,
 and `invertedfermata` come from ABC/MusicXML and have no LilyPond

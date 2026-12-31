@@ -913,7 +913,12 @@ impl Interpreter {
                         let number = child
                             .attr("number")
                             .and_then(|value| value.parse::<u32>().ok());
-                        let line_end = child.attr("line-end").map(str::to_string);
+                        // line-end="none" is the unspecified
+                        // neutral form.
+                        let line_end = child
+                            .attr("line-end")
+                            .filter(|value| *value != "none")
+                            .map(str::to_string);
                         let attachment = match (child.name.as_str(), child.attr("type")) {
                             (_, Some("continue")) => None,
                             ("dashes", Some("start")) => Some(Attachment::DashesStart { number }),

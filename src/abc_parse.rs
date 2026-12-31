@@ -56,13 +56,16 @@ struct Parser {
     macros: Vec<(Vec<char>, Vec<char>)>,
     // Macro expansion count, bounded against recursive macros.
     macro_expansions: usize,
-    // I:linebreak symbol character, when one is declared.
-    linebreak_char: Option<char>,
+    // I:linebreak symbol characters, when any are declared.
+    linebreak_chars: Vec<char>,
     // & overlay branches collected so far in the current bar,
     // and the marks index where the current branch segment
     // starts.
     overlay_branches: Option<Vec<Vec<Event>>>,
     overlay_segment_start: usize,
+    // Deferred error from a %% directive met while skipping
+    // space, which cannot itself fail.
+    directive_error: Option<String>,
 }
 
 impl Parser {
@@ -101,12 +104,25 @@ impl Parser {
                     self.pos += 1;
                 }
                 Some('%') => {
-                    // %% directives are not represented.
+                    // %% typesetting directives are not
+                    // represented, except %%score/%%staves,
+                    // which define multi-voice layout: that
+                    // is undefined here, not silently dropped.
+                    let start = self.pos;
                     while let Some(c) = self.peek() {
                         if c == '\n' {
                             break;
                         }
                         self.pos += 1;
+                    }
+                    let line: String = self.chars[start..self.pos].iter().collect();
+                    let directive = line
+                        .strip_prefix("%%")
+                        .and_then(|rest| rest.split_whitespace().next())
+                        .unwrap_or("");
+                    if matches!(directive, "score" | "staves") {
+                        self.directive_error =
+                            Some(format!("ABC %%{directive} layout is undefined"));
                     }
                 }
                 _ => break,
@@ -878,22 +894,19 @@ impl Parser {
     }
 
     // I: instruction field. Only linebreak is represented:
-    // `I:linebreak $` makes $ a line-break symbol in the body,
-    // `<none>` declares no symbol, and `<EOL>` is the default
-    // typesetting break, which is not a neutral event. Other
-    // instructions are read, not represented.
+    // `I:linebreak $` makes $ a line-break symbol in the body.
+    // Options $, !, <EOL>, and <none> may combine, as in
+    // `I:linebreak <EOL> $`; <EOL> is the default typesetting
+    // break and <none> automatic breaking, neither a neutral
+    // event. Other instructions are read, not represented.
     fn instruction_field(&mut self, value: &str) -> Result<(), ParseError> {
         if let Some(rest) = value.strip_prefix("linebreak") {
-            let rest = rest.trim();
-            match rest {
-                "<none>" | "<EOL>" | "" => self.linebreak_char = None,
-                _ => {
-                    let mut chars = rest.chars();
-                    let symbol = chars.next().unwrap();
-                    if chars.next().is_some() || symbol.is_ascii_alphanumeric() {
-                        return Err(self.error("invalid I:linebreak symbol"));
-                    }
-                    self.linebreak_char = Some(symbol);
+            self.linebreak_chars.clear();
+            for option in rest.split_whitespace() {
+                match option {
+                    "<none>" | "<EOL>" => {}
+                    "$" | "!" => self.linebreak_chars.push(option.chars().next().unwrap()),
+                    _ => return Err(self.error("invalid I:linebreak option")),
                 }
             }
         }
@@ -921,23 +934,79 @@ impl Parser {
         Ok(())
     }
 
-    // Expand one macro at the current position, longest pattern
-    // first. True when a macro expanded.
+    // Expand one macro at the current position, longest match
+    // first. A pattern may contain `n` as a note placeholder,
+    // as in `m: On/ = [n/n,/]`: it matches one note name with
+    // accidental and octave marks, and each `n` in the
+    // replacement is replaced by that note. True when a macro
+    // expanded.
     fn expand_macro(&mut self) -> Result<bool, ParseError> {
+        // Match one pattern at the current position, returning
+        // the consumed length and the placeholder note, if any.
+        fn match_pattern(pattern: &[char], chars: &[char]) -> Option<(usize, Option<Vec<char>>)> {
+            let mut pos = 0;
+            let mut note: Option<Vec<char>> = None;
+            for &want in pattern {
+                if want == 'n' {
+                    if let Some(note) = &note {
+                        // A repeated placeholder matches the
+                        // same note again.
+                        if !chars[pos..].starts_with(note) {
+                            return None;
+                        }
+                        pos += note.len();
+                        continue;
+                    }
+                    let start = pos;
+                    if matches!(chars.get(pos), Some('^' | '_' | '=')) {
+                        // Double accidentals are two marks.
+                        pos += 1;
+                        if chars.get(pos) == chars.get(start)
+                            && matches!(chars.get(pos), Some('^' | '_'))
+                        {
+                            pos += 1;
+                        }
+                    }
+                    if !matches!(chars.get(pos), Some('A'..='G' | 'a'..='g')) {
+                        return None;
+                    }
+                    pos += 1;
+                    while matches!(chars.get(pos), Some('\'' | ',')) {
+                        pos += 1;
+                    }
+                    note = Some(chars[start..pos].to_vec());
+                } else {
+                    if chars.get(pos) != Some(&want) {
+                        return None;
+                    }
+                    pos += 1;
+                }
+            }
+            Some((pos, note))
+        }
         let matched = self
             .macros
             .iter()
-            .filter(|(pattern, _)| self.chars[self.pos..].starts_with(pattern))
-            .max_by_key(|(pattern, _)| pattern.len())
-            .map(|(pattern, replacement)| (pattern.len(), replacement.clone()));
-        let Some((length, replacement)) = matched else {
+            .filter_map(|(pattern, replacement)| {
+                match_pattern(pattern, &self.chars[self.pos..])
+                    .map(|(length, note)| (length, replacement.clone(), note))
+            })
+            .max_by_key(|(length, _, _)| *length);
+        let Some((length, replacement, note)) = matched else {
             return Ok(false);
         };
         self.macro_expansions += 1;
         if self.macro_expansions > 10_000 {
             return Err(self.error("ABC macro expansion limit exceeded"));
         }
-        self.chars.splice(self.pos..self.pos + length, replacement);
+        let expanded: Vec<char> = match &note {
+            Some(note) => replacement
+                .iter()
+                .flat_map(|&c| if c == 'n' { note.clone() } else { vec![c] })
+                .collect(),
+            None => replacement,
+        };
+        self.chars.splice(self.pos..self.pos + length, expanded);
         Ok(true)
     }
 
@@ -1280,6 +1349,9 @@ impl Parser {
     fn parse(mut self) -> Result<Music, ParseError> {
         loop {
             self.skip_space();
+            if let Some(message) = self.directive_error.take() {
+                return Err(self.error(&message));
+            }
             let Some(c) = self.peek() else {
                 break;
             };
@@ -1296,7 +1368,7 @@ impl Parser {
                 continue;
             }
             // I:linebreak symbol is a line break event.
-            if self.linebreak_char == Some(c) {
+            if self.linebreak_chars.contains(&c) {
                 self.finalize_overlay()?;
                 self.pos += 1;
                 self.emit_context(Event::LineBreak);
@@ -1564,9 +1636,10 @@ pub fn parse_abc(source: &str) -> Result<Music, ParseError> {
         symbol_stack_start: None,
         macros: Vec::new(),
         macro_expansions: 0,
-        linebreak_char: None,
+        linebreak_chars: Vec::new(),
         overlay_branches: None,
         overlay_segment_start: 0,
+        directive_error: None,
     }
     .parse()
 }

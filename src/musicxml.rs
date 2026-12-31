@@ -986,9 +986,13 @@ fn span_direction(
     line_end: Option<&str>,
 ) -> String {
     let number = number.map_or(String::new(), |n| format!(" number=\"{n}\""));
-    let line_end = line_end.map_or(String::new(), |kind| {
-        format!(" line-end=\"{}\"", escape_xml(kind))
-    });
+    // Bracket line-end is required in MusicXML; an unspecified
+    // neutral line-end prints as "none".
+    let line_end = match (kind, line_end) {
+        ("bracket", None) => " line-end=\"none\"".to_string(),
+        (_, Some(kind)) => format!(" line-end=\"{}\"", escape_xml(kind)),
+        _ => String::new(),
+    };
     format!(
         "<direction placement=\"above\"><direction-type><{kind} type=\"{span_type}\"{number}{line_end}/></direction-type></direction>"
     )

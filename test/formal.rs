@@ -1387,6 +1387,13 @@ fn abc_macro_overlay_linebreak() {
     let redefined = parse_abc("X:1\nL:1/4\nm: ~g2 = {g}g2\nm: ~g2 = g2\nK:C\n~g2 |\n").unwrap();
     assert_eq!(redefined, parse_abc("X:1\nL:1/4\nK:C\ng2 |\n").unwrap());
     assert!(parse_abc("X:1\nm: ~g2 =\nK:C\nC |\n").is_err());
+    // A pattern may contain n as a note placeholder: On/ plays
+    // the note with the note below it, for any note.
+    let placeholder = parse_abc("X:1\nL:1/4\nm: On/ = [n/n,/]\nK:C\nOC/ O^F/ |\n").unwrap();
+    assert_eq!(
+        placeholder,
+        parse_abc("X:1\nL:1/4\nK:C\n[C/C,/] [^F/^F,/] |\n").unwrap()
+    );
     assert!(parse_abc("X:1\nL:1/4\nm: ~g2 = ~g2\nK:C\n~g2 |\n").is_err());
     // Overlay: E G sounds with C D; context stays outside.
     let overlay = parse_abc("X:1\nL:1/4\nK:C\nC D & E G | A |\n").unwrap();
@@ -1414,9 +1421,16 @@ fn abc_macro_overlay_linebreak() {
         Some(Event::Simultaneous(branches)) if branches.len() == 3
     ));
     assert!(parse_abc("X:1\nL:1/4\nK:C\n& E |\n").is_err());
+    // %%score defines multi-voice layout, undefined here;
+    // typesetting directives are read, not represented.
+    assert!(parse_abc("X:1\n%%score {1 2}\nL:1/4\nK:C\nC |\n").is_err());
+    assert!(parse_abc("X:1\n%%titlefont Times 16\nL:1/4\nK:C\nC |\n").is_ok());
     assert!(parse_abc("X:1\nL:1/4\nK:C\nC & |\n").is_err());
     // I:linebreak $ makes $ a line break; <none> removes it.
     let broken = parse_abc("X:1\nL:1/4\nI:linebreak $\nK:C\nC D $ E |\n").unwrap();
     assert!(broken.events.contains(&Event::LineBreak));
     assert!(parse_abc("X:1\nL:1/4\nI:linebreak <none>\nK:C\nC $ E |\n").is_err());
+    // Options combine: <EOL> $ still makes $ a line break.
+    let combined = parse_abc("X:1\nL:1/4\nI:linebreak <EOL> $\nK:C\nC $ E |\n").unwrap();
+    assert!(combined.events.contains(&Event::LineBreak));
 }
