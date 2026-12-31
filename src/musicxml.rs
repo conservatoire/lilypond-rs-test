@@ -345,10 +345,14 @@ impl Xml {
                     );
                     self.events(events, scale, grace)?;
                     if alternatives.is_empty() {
-                        self.push(
-                            "<barline location=\"right\"><bar-style>light-heavy</bar-style><repeat direction=\"backward\"/></barline>"
-                                .to_string(),
-                        );
+                        let times = if *count != 2 {
+                            format!(" times=\"{count}\"")
+                        } else {
+                            String::new()
+                        };
+                        self.push(format!(
+                            "<barline location=\"right\"><bar-style>light-heavy</bar-style><repeat direction=\"backward\"{times}/></barline>"
+                        ));
                         self.new_measure();
                     } else {
                         for (index, alternative) in alternatives.iter().enumerate() {
@@ -652,33 +656,66 @@ impl Xml {
         let mut articulations = String::new();
         let mut ornaments = String::new();
         let mut technical = String::new();
+        // Placement of the first directed articulation, per group.
+        let mut articulation_placement = "";
+        let mut ornament_placement = "";
+        let mut technical_placement = "";
         for attachment in attachments {
             match attachment {
-                Attachment::Articulation { name, .. } => match name.as_str() {
-                    "staccato" => articulations.push_str("<staccato/>"),
-                    "staccatissimo" => articulations.push_str("<staccatissimo/>"),
-                    "accent" => articulations.push_str("<accent/>"),
-                    "tenuto" => articulations.push_str("<tenuto/>"),
-                    "marcato" => articulations.push_str("<strong-accent/>"),
-                    "portato" => articulations.push_str("<detached-legato/>"),
-                    "fermata" | "shortfermata" | "longfermata" | "verylongfermata" => {
-                        parts.push("<fermata/>".to_string());
+                Attachment::Articulation { name, direction } => {
+                    let placement = match direction {
+                        Direction::Up => " placement=\"above\"",
+                        Direction::Down => " placement=\"below\"",
+                        Direction::Neutral => "",
+                    };
+                    // Record group placement from direction.
+                    match name.as_str() {
+                        "staccato" | "staccatissimo" | "accent" | "tenuto" | "marcato"
+                        | "portato"
+                            if articulation_placement.is_empty() =>
+                        {
+                            articulation_placement = placement;
+                        }
+                        "trill" | "mordent" | "upmordent" | "prall" | "upprall" | "turn"
+                        | "reverseturn"
+                            if ornament_placement.is_empty() =>
+                        {
+                            ornament_placement = placement;
+                        }
+                        "upbow" | "downbow" | "open" | "stopped" | "harmonic" | "flageolet"
+                        | "thumb" | "heel" | "lheel" | "rheel" | "toe" | "ltoe" | "rtoe"
+                            if technical_placement.is_empty() =>
+                        {
+                            technical_placement = placement;
+                        }
+                        _ => {}
                     }
-                    "trill" => ornaments.push_str("<trill-mark/>"),
-                    "mordent" | "upmordent" => ornaments.push_str("<mordent/>"),
-                    "prall" | "upprall" => ornaments.push_str("<inverted-mordent/>"),
-                    "turn" => ornaments.push_str("<turn/>"),
-                    "reverseturn" => ornaments.push_str("<inverted-turn/>"),
-                    "upbow" => technical.push_str("<up-bow/>"),
-                    "downbow" => technical.push_str("<down-bow/>"),
-                    "open" => technical.push_str("<open-string/>"),
-                    "stopped" => technical.push_str("<stopped/>"),
-                    "harmonic" | "flageolet" => technical.push_str("<harmonic/>"),
-                    "thumb" => technical.push_str("<thumb-position/>"),
-                    "heel" | "lheel" | "rheel" => technical.push_str("<heel/>"),
-                    "toe" | "ltoe" | "rtoe" => technical.push_str("<toe/>"),
-                    _ => {}
-                },
+                    match name.as_str() {
+                        "staccato" => articulations.push_str("<staccato/>"),
+                        "staccatissimo" => articulations.push_str("<staccatissimo/>"),
+                        "accent" => articulations.push_str("<accent/>"),
+                        "tenuto" => articulations.push_str("<tenuto/>"),
+                        "marcato" => articulations.push_str("<strong-accent/>"),
+                        "portato" => articulations.push_str("<detached-legato/>"),
+                        "fermata" | "shortfermata" | "longfermata" | "verylongfermata" => {
+                            parts.push(format!("<fermata{placement}/>"));
+                        }
+                        "trill" => ornaments.push_str("<trill-mark/>"),
+                        "mordent" | "upmordent" => ornaments.push_str("<mordent/>"),
+                        "prall" | "upprall" => ornaments.push_str("<inverted-mordent/>"),
+                        "turn" => ornaments.push_str("<turn/>"),
+                        "reverseturn" => ornaments.push_str("<inverted-turn/>"),
+                        "upbow" => technical.push_str("<up-bow/>"),
+                        "downbow" => technical.push_str("<down-bow/>"),
+                        "open" => technical.push_str("<open-string/>"),
+                        "stopped" => technical.push_str("<stopped/>"),
+                        "harmonic" | "flageolet" => technical.push_str("<harmonic/>"),
+                        "thumb" => technical.push_str("<thumb-position/>"),
+                        "heel" | "lheel" | "rheel" => technical.push_str("<heel/>"),
+                        "toe" | "ltoe" | "rtoe" => technical.push_str("<toe/>"),
+                        _ => {}
+                    }
+                }
                 Attachment::Fingering(digit) => {
                     technical.push_str(&format!("<fingering>{digit}</fingering>"));
                 }
@@ -686,13 +723,19 @@ impl Xml {
             }
         }
         if !articulations.is_empty() {
-            parts.push(format!("<articulations>{articulations}</articulations>"));
+            parts.push(format!(
+                "<articulations{articulation_placement}>{articulations}</articulations>"
+            ));
         }
         if !ornaments.is_empty() {
-            parts.push(format!("<ornaments>{ornaments}</ornaments>"));
+            parts.push(format!(
+                "<ornaments{ornament_placement}>{ornaments}</ornaments>"
+            ));
         }
         if !technical.is_empty() {
-            parts.push(format!("<technical>{technical}</technical>"));
+            parts.push(format!(
+                "<technical{technical_placement}>{technical}</technical>"
+            ));
         }
         if parts.is_empty() {
             String::new()
@@ -900,7 +943,8 @@ pub fn print_musicxml(music: &Music) -> Result<String, ConversionError> {
         "<attributes><divisions>{divisions}</divisions></attributes>"
     ));
     xml.events(&music.events, Scale::one(), None)?;
-    // Drop a trailing empty measure from a final bar check.
+    // A final bar check leaves a trailing empty measure; mark it
+    // as a regular barline on the last real measure instead.
     if xml.measures.len() > 1
         && xml
             .measures
@@ -908,6 +952,11 @@ pub fn print_musicxml(music: &Music) -> Result<String, ConversionError> {
             .is_some_and(|measure| measure.items.is_empty())
     {
         xml.measures.pop();
+        if let Some(measure) = xml.measures.last_mut() {
+            measure.items.push(
+                "<barline location=\"right\"><bar-style>regular</bar-style></barline>".to_string(),
+            );
+        }
     }
     let mut out = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<score-partwise version=\"4.0\">\n<part-list><score-part id=\"P1\"><part-name>Music</part-name></score-part></part-list>\n<part id=\"P1\">\n",

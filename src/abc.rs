@@ -122,8 +122,8 @@ impl Abc {
                 }
                 // Slurs, phrasing slurs, beams, fingerings are
                 // handled by the caller or have no ABC form here.
-                Attachment::Fingering(_) => {
-                    return Err(Self::error("fingering has no ABC mapping"));
+                Attachment::Fingering(digit) => {
+                    out.push_str(&format!("!{digit}!"));
                 }
                 _ => {}
             }
@@ -279,7 +279,14 @@ impl Abc {
                 bpm,
             } => {
                 if let (Some(duration), Some(bpm)) = (duration, bpm) {
-                    self.push_token(&format!("[Q:{}/{}={}]", duration.num, duration.den, bpm));
+                    let text = text
+                        .as_ref()
+                        .map(|text| format!("\"{}\" ", text.replace('"', "'")))
+                        .unwrap_or_default();
+                    self.push_token(&format!(
+                        "[Q:{text}{}/{}={}]",
+                        duration.num, duration.den, bpm
+                    ));
                 } else if let Some(text) = text {
                     self.push_token(&format!("[Q:\"{}\"]", text.replace('"', "'")));
                 }
@@ -329,16 +336,25 @@ impl Abc {
                     GraceKind::Grace | GraceKind::Appoggiatura => "",
                 };
                 let mut part = format!("{{{slash}");
-                // Grace pitches only; durations have no time value.
+                // Grace durations are written explicitly; they
+                // carry no time value in ABC.
                 for grace_event in events {
                     match grace_event {
-                        Event::Note { pitch, .. } => part.push_str(&self.pitch(*pitch)?),
-                        Event::Chord { notes, .. } => {
+                        Event::Note {
+                            pitch, duration, ..
+                        } => {
+                            part.push_str(&self.pitch(*pitch)?);
+                            part.push_str(&Self::duration(*duration));
+                        }
+                        Event::Chord {
+                            notes, duration, ..
+                        } => {
                             part.push('[');
                             for note in notes {
                                 part.push_str(&self.pitch(note.pitch)?);
                             }
                             part.push(']');
+                            part.push_str(&Self::duration(*duration));
                         }
                         _ => return Err(Self::error("non-note grace event has no ABC mapping")),
                     }
@@ -421,7 +437,7 @@ pub(crate) fn key_fifths(pitch: Pitch, mode: Mode) -> i32 {
 }
 
 // Alter per step imposed by a key signature.
-fn key_alters(pitch: Pitch, mode: Mode) -> HashMap<Step, i32> {
+pub(crate) fn key_alters(pitch: Pitch, mode: Mode) -> HashMap<Step, i32> {
     let fifths = key_fifths(pitch, mode);
     let sharp_order = [
         Step::F,
@@ -474,6 +490,32 @@ fn key_name(pitch: Pitch, mode: Mode) -> Result<String, ConversionError> {
         Mode::Locrian => "loc",
     });
     Ok(name)
+}
+
+/// Tonic pitch (octave 3) for a key signature fifths count and
+/// mode, choosing the spelling with alteration in -1..=1.
+pub(crate) fn key_tonic(fifths: i32, mode: Mode) -> Option<Pitch> {
+    for alter in [0, 1, -1] {
+        for step in [
+            Step::C,
+            Step::D,
+            Step::E,
+            Step::F,
+            Step::G,
+            Step::A,
+            Step::B,
+        ] {
+            let pitch = Pitch {
+                step,
+                alter,
+                octave: 3,
+            };
+            if key_fifths(pitch, mode) == fifths {
+                return Some(pitch);
+            }
+        }
+    }
+    None
 }
 
 /// Print music as an ABC tune body with unit length 1/4.

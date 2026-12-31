@@ -1,0 +1,1053 @@
+// ABC notation input to the neutral representation.
+//
+// Supported: header fields (X/T/C/O/R/A/B/D/F/G/H/N/S/Z metadata is
+// read and not represented, M metre, L unit length, Q tempo, K key
+// with clef, V single voice), inline fields [K:...] [M:...]
+// [Q:...] [L:...], notes with ^ _ = accidentals holding within the
+// bar over the key signature, chords, rests z, spacer rests x,
+// multi-measure rests Z, ties, slurs, tuplets (p:q:r and (p,
+// grace notes, decorations and !...! symbols, dynamics and
+// hairpins, annotations, broken rhythm > <, bar lines, volta
+// repeats with endings, and comments. Multiple voices, lyrics,
+// explicit key signatures, and transposition are errors rather
+// than silently dropped; they are undefined in the neutral form.
+
+use std::collections::HashMap;
+
+use crate::abc::key_alters;
+use crate::parse::ParseError;
+use crate::sequence::{Mark, assemble};
+use crate::types::{
+    Attachment, ChordNote, Direction, Duration, Event, GraceKind, Mode, Music, Pitch, Step,
+};
+
+// ABC parser state.
+struct Parser {
+    chars: Vec<char>,
+    pos: usize,
+    marks: Vec<Mark>,
+    // Unit length L: and whether it was given explicitly.
+    unit: Duration,
+    unit_explicit: bool,
+    meter: Option<(u32, u32)>,
+    key_alters: HashMap<Step, i32>,
+    bar_alters: HashMap<(Step, i32), i32>,
+    // Decorations/slur starts waiting for the next note-like event.
+    pending: Vec<Attachment>,
+    // Open tuplet: (num, den, remaining count, collected events).
+    tuplet: Option<(u32, u32, usize, Vec<Event>)>,
+    // Broken-rhythm factor for the next note duration.
+    next_factor: Option<(u32, u32)>,
+    body_started: bool,
+    voices: Vec<String>,
+}
+
+impl Parser {
+    // Error at current position (character offset).
+    fn error(&self, message: &str) -> ParseError {
+        ParseError {
+            offset: self.pos,
+            message: message.to_string(),
+        }
+    }
+
+    // Current character.
+    fn peek(&self) -> Option<char> {
+        self.chars.get(self.pos).copied()
+    }
+
+    // Character after the current one.
+    fn peek2(&self) -> Option<char> {
+        self.chars.get(self.pos + 1).copied()
+    }
+
+    // Consume and return the current character.
+    fn bump(&mut self) -> Option<char> {
+        let current = self.peek();
+        if current.is_some() {
+            self.pos += 1;
+        }
+        current
+    }
+
+    // Skip whitespace and % comments.
+    fn skip_space(&mut self) {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() => {
+                    self.pos += 1;
+                }
+                Some('%') => {
+                    // %% directives are not represented.
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    // Emit an event, collecting it into an open tuplet when it is
+    // note-like.
+    fn emit(&mut self, event: Event) {
+        let note_like = matches!(
+            event,
+            Event::Note { .. } | Event::Chord { .. } | Event::Rest { .. } | Event::Spacer { .. }
+        );
+        if note_like && let Some((_, _, remaining, collected)) = &mut self.tuplet {
+            collected.push(event);
+            *remaining -= 1;
+            if *remaining == 0 {
+                let (num, den, _, collected) = self.tuplet.take().unwrap();
+                self.marks.push(Mark::Event(Event::Tuplet {
+                    num,
+                    den,
+                    events: collected,
+                }));
+            }
+            return;
+        }
+        self.marks.push(Mark::Event(event));
+    }
+
+    // Emit a non-note event, flushing an open tuplet first.
+    fn emit_context(&mut self, event: Event) {
+        self.flush_tuplet();
+        self.marks.push(Mark::Event(event));
+    }
+
+    // Close an open tuplet with however many notes it collected.
+    fn flush_tuplet(&mut self) {
+        if let Some((num, den, _, collected)) = self.tuplet.take()
+            && !collected.is_empty()
+        {
+            self.marks.push(Mark::Event(Event::Tuplet {
+                num,
+                den,
+                events: collected,
+            }));
+        }
+    }
+
+    // Attach pending decorations to a note-like event.
+    fn take_pending(&mut self, attachments: &mut Vec<Attachment>) {
+        let mut pending = std::mem::take(&mut self.pending);
+        pending.append(attachments);
+        *attachments = pending;
+    }
+
+    // Attach an attachment to the last note-like event emitted.
+    fn attach_last(&mut self, attachment: Attachment) -> Result<(), ParseError> {
+        fn attach(events: &mut [Event], attachment: Attachment) -> bool {
+            for event in events.iter_mut().rev() {
+                match event {
+                    Event::Note { attachments, .. }
+                    | Event::Chord { attachments, .. }
+                    | Event::Rest { attachments, .. }
+                    | Event::Spacer { attachments, .. }
+                    | Event::MultiMeasureRest { attachments, .. } => {
+                        attachments.push(attachment);
+                        return true;
+                    }
+                    Event::Tuplet { events, .. }
+                    | Event::Grace { events, .. }
+                    | Event::Repeat { events, .. } => {
+                        if attach(events, attachment.clone()) {
+                            return true;
+                        }
+                    }
+                    Event::Simultaneous(branches) => {
+                        for branch in branches.iter_mut().rev() {
+                            if attach(branch, attachment.clone()) {
+                                return true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        if let Some((_, _, _, collected)) = &mut self.tuplet
+            && attach(collected, attachment.clone())
+        {
+            return Ok(());
+        }
+        for mark in self.marks.iter_mut().rev() {
+            if let Mark::Event(event) = mark
+                && attach(std::slice::from_mut(event), attachment.clone())
+            {
+                return Ok(());
+            }
+        }
+        Err(self.error("slur end with no preceding note"))
+    }
+
+    // Scale the last note-like duration by a factor (broken rhythm).
+    fn scale_last_duration(&mut self, num: u32, den: u32) -> Result<(), ParseError> {
+        fn scale(events: &mut [Event], num: u32, den: u32) -> bool {
+            for event in events.iter_mut().rev() {
+                match event {
+                    Event::Note { duration, .. }
+                    | Event::Chord { duration, .. }
+                    | Event::Rest { duration, .. }
+                    | Event::Spacer { duration, .. } => {
+                        *duration = Duration::new(duration.num * num, duration.den * den);
+                        return true;
+                    }
+                    Event::Tuplet { events, .. } => {
+                        if scale(events, num, den) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        if let Some((_, _, _, collected)) = &mut self.tuplet
+            && scale(collected, num, den)
+        {
+            return Ok(());
+        }
+        for mark in self.marks.iter_mut().rev() {
+            if let Mark::Event(event) = mark
+                && scale(std::slice::from_mut(event), num, den)
+            {
+                return Ok(());
+            }
+        }
+        Err(self.error("broken rhythm with no preceding note"))
+    }
+
+    // Parse an unsigned integer if present.
+    fn integer(&mut self) -> Option<u32> {
+        let start = self.pos;
+        let mut value: u64 = 0;
+        while let Some(c) = self.peek() {
+            if let Some(digit) = c.to_digit(10) {
+                value = value * 10 + u64::from(digit);
+                if value > u64::from(u32::MAX) {
+                    return None;
+                }
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            None
+        } else {
+            Some(value as u32)
+        }
+    }
+
+    // Duration ratio after a note: n, n/m, /m, /, //, n/.
+    fn duration_ratio(&mut self) -> Result<(u32, u32), ParseError> {
+        let numerator = self.integer();
+        if self.peek() != Some('/') {
+            return Ok((numerator.unwrap_or(1), 1));
+        }
+        let mut slashes = 0u32;
+        while self.peek() == Some('/') {
+            slashes += 1;
+            self.pos += 1;
+        }
+        if let Some(denominator) = self.integer() {
+            if slashes > 1 || denominator == 0 {
+                return Err(self.error("invalid duration"));
+            }
+            Ok((numerator.unwrap_or(1), denominator))
+        } else if slashes > 16 {
+            Err(self.error("invalid duration"))
+        } else {
+            // Each bare slash halves: / is 1/2, // is 1/4.
+            Ok((numerator.unwrap_or(1), 1u32 << slashes))
+        }
+    }
+
+    // Note duration: unit length times ratio times broken factor.
+    fn note_duration(&mut self) -> Result<Duration, ParseError> {
+        let (num, den) = self.duration_ratio()?;
+        let mut duration = Duration::new(self.unit.num * num, self.unit.den * den);
+        if let Some((factor_num, factor_den)) = self.next_factor.take() {
+            duration = Duration::new(duration.num * factor_num, duration.den * factor_den);
+        }
+        Ok(duration)
+    }
+
+    // Accidental prefix: ^ ^^ _ __ =.
+    fn accidental(&mut self) -> Option<i32> {
+        match self.peek() {
+            Some('^') => {
+                self.pos += 1;
+                if self.peek() == Some('^') {
+                    self.pos += 1;
+                    Some(2)
+                } else {
+                    Some(1)
+                }
+            }
+            Some('_') => {
+                self.pos += 1;
+                if self.peek() == Some('_') {
+                    self.pos += 1;
+                    Some(-2)
+                } else {
+                    Some(-1)
+                }
+            }
+            Some('=') => {
+                self.pos += 1;
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+
+    // Pitch after an optional accidental: letter and octave marks.
+    // Explicit accidentals hold within the bar; otherwise the bar
+    // state, then the key signature, determines the alteration.
+    fn pitch(&mut self) -> Result<Option<Pitch>, ParseError> {
+        let explicit = self.accidental();
+        let letter = match self.peek() {
+            Some(c @ ('A'..='G' | 'a'..='g')) => c,
+            _ => {
+                if explicit.is_some() {
+                    return Err(self.error("accidental with no note"));
+                }
+                return Ok(None);
+            }
+        };
+        self.pos += 1;
+        let step = match letter.to_ascii_uppercase() {
+            'C' => Step::C,
+            'D' => Step::D,
+            'E' => Step::E,
+            'F' => Step::F,
+            'G' => Step::G,
+            'A' => Step::A,
+            _ => Step::B,
+        };
+        let mut octave = if letter.is_ascii_uppercase() { 4 } else { 5 };
+        loop {
+            match self.peek() {
+                Some('\'') => {
+                    octave += 1;
+                    self.pos += 1;
+                }
+                Some(',') => {
+                    octave -= 1;
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        let alter = match explicit {
+            Some(alter) => {
+                self.bar_alters.insert((step, octave), alter);
+                alter
+            }
+            None => self
+                .bar_alters
+                .get(&(step, octave))
+                .copied()
+                .unwrap_or_else(|| self.key_alters.get(&step).copied().unwrap_or(0)),
+        };
+        Ok(Some(Pitch {
+            step,
+            alter,
+            octave,
+        }))
+    }
+
+    // Tie marker after a note or chord.
+    fn tie(&mut self) -> bool {
+        if self.peek() == Some('-') {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    // One note, chord, or rest at the current position, with
+    // pending decorations attached. Returns false when the current
+    // position starts none of these.
+    fn note_like(&mut self) -> Result<bool, ParseError> {
+        match self.peek() {
+            Some('[') => {
+                // Chord: [ pitches ] duration tie.
+                self.pos += 1;
+                let mut notes = Vec::new();
+                let mut inner_duration = None;
+                loop {
+                    self.skip_space();
+                    if self.peek() == Some(']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    let Some(pitch) = self.pitch()? else {
+                        return Err(self.error("expected pitch in chord"));
+                    };
+                    let (num, den) = self.duration_ratio()?;
+                    if (num, den) != (1, 1) && inner_duration.is_none() {
+                        inner_duration =
+                            Some(Duration::new(self.unit.num * num, self.unit.den * den));
+                    }
+                    let tie = self.tie();
+                    notes.push(ChordNote { pitch, tie });
+                }
+                if notes.is_empty() {
+                    return Err(self.error("empty chord"));
+                }
+                let mut duration = self.note_duration()?;
+                if duration == self.unit
+                    && let Some(inner) = inner_duration
+                {
+                    duration = inner;
+                }
+                let tie = self.tie();
+                let mut attachments = Vec::new();
+                self.take_pending(&mut attachments);
+                self.body_started = true;
+                self.emit(Event::Chord {
+                    notes,
+                    duration,
+                    tie,
+                    attachments,
+                });
+                Ok(true)
+            }
+            Some('z' | 'x' | 'Z' | 'X') => {
+                let letter = self.bump().unwrap();
+                let duration = if letter == 'Z' || letter == 'X' {
+                    // Multi-measure rest: the count is in whole
+                    // notes, matching print_abc.
+                    let (num, den) = self.duration_ratio()?;
+                    Duration::new(num, den)
+                } else {
+                    self.note_duration()?
+                };
+                let mut attachments = Vec::new();
+                self.take_pending(&mut attachments);
+                self.body_started = true;
+                self.emit(match letter {
+                    'z' => Event::Rest {
+                        duration,
+                        attachments,
+                    },
+                    'x' => Event::Spacer {
+                        duration,
+                        attachments,
+                    },
+                    _ => Event::MultiMeasureRest {
+                        duration,
+                        attachments,
+                    },
+                });
+                Ok(true)
+            }
+            Some(_) => {
+                let Some(pitch) = self.pitch()? else {
+                    return Ok(false);
+                };
+                let duration = self.note_duration()?;
+                let tie = self.tie();
+                let mut attachments = Vec::new();
+                self.take_pending(&mut attachments);
+                self.body_started = true;
+                self.emit(Event::Note {
+                    pitch,
+                    duration,
+                    tie,
+                    attachments,
+                });
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    // Grace notes { ... } or acciaccatura {/ ... }.
+    fn grace(&mut self) -> Result<(), ParseError> {
+        self.pos += 1; // {
+        let kind = if self.peek() == Some('/') {
+            self.pos += 1;
+            GraceKind::Acciaccatura
+        } else {
+            GraceKind::Grace
+        };
+        let mut events = Vec::new();
+        loop {
+            self.skip_space();
+            match self.peek() {
+                Some('}') => {
+                    self.pos += 1;
+                    break;
+                }
+                Some('[') => {
+                    self.pos += 1;
+                    let mut notes = Vec::new();
+                    loop {
+                        self.skip_space();
+                        if self.peek() == Some(']') {
+                            self.pos += 1;
+                            break;
+                        }
+                        let Some(pitch) = self.pitch()? else {
+                            return Err(self.error("expected pitch in grace chord"));
+                        };
+                        let _ = self.duration_ratio()?;
+                        notes.push(ChordNote { pitch, tie: false });
+                    }
+                    let duration = self.note_duration()?;
+                    events.push(Event::Chord {
+                        notes,
+                        duration,
+                        tie: false,
+                        attachments: Vec::new(),
+                    });
+                }
+                Some(_) => {
+                    let Some(pitch) = self.pitch()? else {
+                        return Err(self.error("expected grace note"));
+                    };
+                    let duration = self.note_duration()?;
+                    events.push(Event::Note {
+                        pitch,
+                        duration,
+                        tie: false,
+                        attachments: Vec::new(),
+                    });
+                }
+                None => return Err(self.error("unterminated grace notes")),
+            }
+        }
+        if events.is_empty() {
+            return Err(self.error("empty grace notes"));
+        }
+        self.body_started = true;
+        // Grace notes attach to the following note and do not count
+        // toward a tuplet; pending decorations stay for that note.
+        self.marks.push(Mark::Event(Event::Grace { kind, events }));
+        Ok(())
+    }
+
+    // Decoration letter before a note.
+    fn decoration(&mut self, letter: char) {
+        let name = match letter {
+            '.' => "staccato",
+            'H' => "fermata",
+            'L' => "accent",
+            'M' => "mordent",
+            'O' => "coda",
+            'P' => "prall",
+            'S' => "segno",
+            'T' => "trill",
+            'u' => "upbow",
+            'v' => "downbow",
+            'R' => "turn",
+            _ => return,
+        };
+        self.pending.push(Attachment::Articulation {
+            name: name.to_string(),
+            direction: Direction::Neutral,
+        });
+    }
+
+    // !...! or +...+ symbol before a note.
+    fn symbol(&mut self, closer: char) -> Result<(), ParseError> {
+        self.pos += 1; // opener
+        let mut name = String::new();
+        while let Some(c) = self.peek() {
+            if c == closer {
+                break;
+            }
+            name.push(c);
+            self.pos += 1;
+        }
+        if self.peek() != Some(closer) {
+            return Err(self.error("unterminated decoration symbol"));
+        }
+        self.pos += 1;
+        let attachment = match name.as_str() {
+            "ppppp" | "pppp" | "ppp" | "pp" | "p" | "mp" | "mf" | "f" | "ff" | "fff" | "ffff"
+            | "fffff" | "sfz" | "sffz" | "sf" | "spp" | "sp" | "rfz" | "fz" | "fp" => {
+                Attachment::Dynamic(name)
+            }
+            "<(" | "crescendo(" => Attachment::CrescendoStart,
+            ">(" | "diminuendo(" => Attachment::DecrescendoStart,
+            "<)" | "crescendo)" | ">)" | "diminuendo)" => Attachment::HairpinEnd,
+            "0" | "1" | "2" | "3" | "4" | "5" => Attachment::Fingering(name.parse().unwrap()),
+            "staccato" | "fermata" | "accent" | "tenuto" | "marcato" | "portato" | "trill"
+            | "mordent" | "turn" | "upbow" | "downbow" | "segno" | "coda" | "open" | "stopped"
+            | "harmonic" | "thumb" | "heel" | "toe" => Attachment::Articulation {
+                name,
+                direction: Direction::Neutral,
+            },
+            _ => return Err(self.error(&format!("unsupported decoration !{name}!"))),
+        };
+        self.pending.push(attachment);
+        Ok(())
+    }
+
+    // Quoted annotation "..." before a note. A leading ^ or _
+    // gives placement; plain text is a chord symbol in ABC and is
+    // represented as neutral text (undefined distinction).
+    fn annotation(&mut self) -> Result<(), ParseError> {
+        self.pos += 1; // "
+        let mut text = String::new();
+        while let Some(c) = self.peek() {
+            if c == '"' {
+                break;
+            }
+            text.push(c);
+            self.pos += 1;
+        }
+        if self.peek() != Some('"') {
+            return Err(self.error("unterminated annotation"));
+        }
+        self.pos += 1;
+        let (direction, text) = match text.strip_prefix('^') {
+            Some(rest) => (Direction::Up, rest.to_string()),
+            None => match text.strip_prefix('_') {
+                Some(rest) => (Direction::Down, rest.to_string()),
+                None => (Direction::Neutral, text),
+            },
+        };
+        self.pending.push(Attachment::Text { direction, text });
+        Ok(())
+    }
+
+    // Tuplet marker (p, (p:q, or (p:q:r.
+    fn tuplet_marker(&mut self) -> Result<bool, ParseError> {
+        // '(' followed by a digit is a tuplet; otherwise slur start.
+        if !self.peek2().is_some_and(|c| c.is_ascii_digit()) {
+            return Ok(false);
+        }
+        self.pos += 1; // (
+        let num = self.integer().unwrap();
+        let mut den = None;
+        let mut count = None;
+        for slot in [&mut den, &mut count] {
+            if self.peek() == Some(':') {
+                self.pos += 1;
+                *slot = self.integer();
+            }
+        }
+        // Default q: triplets in simple time, duplets in compound.
+        let den = den.unwrap_or(match num {
+            2 => 3,
+            3 => 2,
+            4 => 3,
+            6 => 4,
+            8 => 6,
+            _ => num - 1,
+        });
+        if num == 0 || den == 0 {
+            return Err(self.error("invalid tuplet"));
+        }
+        self.flush_tuplet();
+        self.tuplet = Some((num, den, count.unwrap_or(num) as usize, Vec::new()));
+        Ok(true)
+    }
+
+    // Bar line or repeat/ending marker at |, :, [, or ].
+    fn barline(&mut self) -> Result<bool, ParseError> {
+        let rest: String = self.chars[self.pos..].iter().take(3).collect();
+        let (mark, len): (Option<Mark>, usize) = if rest.starts_with(":|:") {
+            // Repeat end and start: two marks.
+            self.flush_tuplet();
+            self.bar_alters.clear();
+            self.marks.push(Mark::RepeatEnd { count: None });
+            self.marks.push(Mark::RepeatStart { count: 2 });
+            self.pos += 3;
+            self.body_started = true;
+            return Ok(true);
+        } else if rest.starts_with("|:") {
+            (Some(Mark::RepeatStart { count: 2 }), 2)
+        } else if rest.starts_with(":|") {
+            (Some(Mark::RepeatEnd { count: None }), 2)
+        } else if rest.starts_with("::") {
+            self.flush_tuplet();
+            self.bar_alters.clear();
+            self.marks.push(Mark::RepeatEnd { count: None });
+            self.marks.push(Mark::RepeatStart { count: 2 });
+            self.pos += 2;
+            self.body_started = true;
+            return Ok(true);
+        } else if rest.starts_with("||") {
+            (Some(Mark::Event(Event::BarLine("||".to_string()))), 2)
+        } else if rest.starts_with("|]") {
+            (Some(Mark::Event(Event::BarLine("|.".to_string()))), 2)
+        } else if rest.starts_with("[|") {
+            (Some(Mark::Event(Event::BarLine(".|".to_string()))), 2)
+        } else if rest.starts_with('|') || rest.starts_with('[') {
+            // Ending |1 / [1, or a plain bar check.
+            let digit = rest.chars().nth(1).and_then(|c| c.to_digit(10));
+            match digit {
+                Some(number) => (Some(Mark::EndingStart(number)), 2),
+                None if rest.starts_with('|') => (Some(Mark::Event(Event::BarCheck)), 1),
+                None => return Ok(false),
+            }
+        } else {
+            return Ok(false);
+        };
+        self.flush_tuplet();
+        self.bar_alters.clear();
+        if let Some(mark) = mark {
+            self.marks.push(mark);
+        }
+        self.pos += len;
+        self.body_started = true;
+        Ok(true)
+    }
+
+    // Field value to end of line or closing bracket.
+    fn field_value(&mut self, inline: bool) -> String {
+        let mut value = String::new();
+        while let Some(c) = self.peek() {
+            if c == '\n' || (inline && c == ']') {
+                break;
+            }
+            value.push(c);
+            self.pos += 1;
+        }
+        value.trim().to_string()
+    }
+
+    // One header/inline field.
+    fn field(&mut self, letter: char, value: &str) -> Result<(), ParseError> {
+        match letter {
+            'X' => {
+                if self.body_started {
+                    return Err(self.error("multiple ABC tunes are undefined"));
+                }
+            }
+            // Metadata fields are read, not represented.
+            'T' | 'C' | 'O' | 'R' | 'A' | 'B' | 'D' | 'F' | 'G' | 'H' | 'N' | 'S' | 'Z' | 'I' => {}
+            'M' => {
+                if value == "none" {
+                    self.meter = None;
+                } else {
+                    let (num, den) =
+                        parse_meter(value).ok_or_else(|| self.error("invalid metre field"))?;
+                    self.meter = Some((num, den));
+                    if !self.unit_explicit {
+                        self.unit = default_unit(self.meter);
+                    }
+                    self.emit_context(Event::Time { num, den });
+                }
+            }
+            'L' => {
+                self.unit =
+                    parse_fraction(value).ok_or_else(|| self.error("invalid unit length field"))?;
+                self.unit_explicit = true;
+            }
+            'Q' => {
+                let tempo = parse_tempo(value).ok_or_else(|| self.error("invalid tempo field"))?;
+                self.emit_context(tempo);
+            }
+            'K' => self.key_field(value)?,
+            'V' => {
+                let voice = value.split_whitespace().next().unwrap_or("").to_string();
+                if !self.voices.contains(&voice) {
+                    self.voices.push(voice);
+                }
+                if self.voices.len() > 1 {
+                    return Err(self.error("multiple ABC voices are undefined"));
+                }
+            }
+            'W' | 'w' => {
+                return Err(self.error("ABC lyrics are undefined"));
+            }
+            'P' => {
+                return Err(self.error("ABC parts are undefined"));
+            }
+            _ => return Err(self.error(&format!("unsupported ABC field {letter}:"))),
+        }
+        Ok(())
+    }
+
+    // Key field: tonic/mode, clef=, none. Explicit accidentals and
+    // transposition are undefined in the neutral form.
+    fn key_field(&mut self, value: &str) -> Result<(), ParseError> {
+        let mut clef = None;
+        let mut key = None;
+        for token in value.split_whitespace() {
+            if let Some(name) = token.strip_prefix("clef=") {
+                clef = Some(name.to_string());
+            } else if token == "exp" || token.starts_with('^') || token.starts_with('_') {
+                return Err(self.error("explicit ABC key signature is undefined"));
+            } else if token.starts_with("transpose=") {
+                if token != "transpose=0" {
+                    return Err(self.error("ABC transposition is undefined"));
+                }
+            } else if token == "none" {
+                key = None;
+                self.key_alters.clear();
+            } else if key.is_none() {
+                key = Some(parse_key_name(token).ok_or_else(|| self.error("invalid key field"))?);
+            } else {
+                return Err(self.error("invalid key field"));
+            }
+        }
+        self.bar_alters.clear();
+        if let Some((pitch, mode)) = key {
+            self.key_alters = key_alters(pitch, mode);
+            self.emit_context(Event::Key { pitch, mode });
+        }
+        if let Some(clef) = clef {
+            self.emit_context(Event::Clef(clef));
+        }
+        Ok(())
+    }
+
+    // Main parse loop.
+    fn parse(mut self) -> Result<Music, ParseError> {
+        loop {
+            self.skip_space();
+            let Some(c) = self.peek() else {
+                break;
+            };
+            // Field line: letter followed by ':'.
+            if c.is_ascii_alphabetic() && self.peek2() == Some(':') {
+                self.pos += 2;
+                let value = self.field_value(false);
+                self.field(c, &value)?;
+                continue;
+            }
+            match c {
+                '[' if self.peek2().is_some_and(|n| n.is_ascii_alphabetic())
+                    && self.chars.get(self.pos + 2) == Some(&':') =>
+                {
+                    // Inline field [K:...].
+                    let letter = self.peek2().unwrap();
+                    self.pos += 3;
+                    let value = self.field_value(true);
+                    if self.peek() != Some(']') {
+                        return Err(self.error("unterminated inline field"));
+                    }
+                    self.pos += 1;
+                    self.field(letter, &value)?;
+                }
+                '{' => self.grace()?,
+                '(' => {
+                    if !self.tuplet_marker()? {
+                        self.pos += 1;
+                        self.pending.push(Attachment::SlurStart);
+                    }
+                }
+                ')' => {
+                    self.pos += 1;
+                    self.attach_last(Attachment::SlurEnd)?;
+                }
+                '.' | 'H' | 'L' | 'M' | 'O' | 'P' | 'S' | 'T' | 'u' | 'v' | 'R' => {
+                    self.pos += 1;
+                    self.decoration(c);
+                }
+                '!' => self.symbol('!')?,
+                '+' => self.symbol('+')?,
+                '"' => self.annotation()?,
+                '>' | '<' => {
+                    // Broken rhythm: > dots the previous note and
+                    // halves the next; < is the reverse. Repeated
+                    // marks compound.
+                    let mut count = 0u32;
+                    while self.peek() == Some(c) {
+                        count += 1;
+                        self.pos += 1;
+                    }
+                    let dotted = (1u32 << (count + 1)) - 1;
+                    let plain = 1u32 << count;
+                    if c == '>' {
+                        self.scale_last_duration(dotted, plain)?;
+                        self.next_factor = Some((1, plain));
+                    } else {
+                        self.scale_last_duration(1, plain)?;
+                        self.next_factor = Some((dotted, plain));
+                    }
+                }
+                '|' | ':' | '[' => {
+                    if !self.barline()? && !self.note_like()? {
+                        return Err(self.error("unexpected character in ABC body"));
+                    }
+                }
+                _ => {
+                    if !self.note_like()? {
+                        return Err(self.error(&format!("unexpected character {c:?} in ABC")));
+                    }
+                }
+            }
+        }
+        self.flush_tuplet();
+        if !self.pending.is_empty() {
+            return Err(self.error("decoration with no following note"));
+        }
+        let events = assemble(self.marks, false).map_err(|message| ParseError {
+            offset: self.pos,
+            message,
+        })?;
+        Ok(Music { events })
+    }
+}
+
+// Default unit length for a metre: 1/16 below 3/4, else 1/8.
+fn default_unit(meter: Option<(u32, u32)>) -> Duration {
+    match meter {
+        Some((num, den)) if num * 4 < den * 3 => Duration::new(1, 16),
+        _ => Duration::new(1, 8),
+    }
+}
+
+// Fraction "n/m" or "n".
+fn parse_fraction(value: &str) -> Option<Duration> {
+    let value = value.trim();
+    match value.split_once('/') {
+        Some((num, den)) => {
+            let num: u32 = num.trim().parse().ok()?;
+            let den: u32 = den.trim().parse().ok()?;
+            if num == 0 || den == 0 {
+                None
+            } else {
+                Some(Duration::new(num, den))
+            }
+        }
+        None => {
+            let num: u32 = value.parse().ok()?;
+            (num > 0).then(|| Duration::new(num, 1))
+        }
+    }
+}
+
+// Metre field: C, C|, n/m, (3+2)/8.
+fn parse_meter(value: &str) -> Option<(u32, u32)> {
+    let value = value.trim();
+    match value {
+        "C" => return Some((4, 4)),
+        "C|" => return Some((2, 2)),
+        _ => {}
+    }
+    let (num, den) = value.split_once('/')?;
+    let num = num.trim().trim_start_matches('(').trim_end_matches(')');
+    let total: u32 = num
+        .split('+')
+        .map(|part| part.trim().parse::<u32>().ok())
+        .sum::<Option<u32>>()?;
+    let den: u32 = den.trim().parse().ok()?;
+    if total == 0 || den == 0 {
+        None
+    } else {
+        Some((total, den))
+    }
+}
+
+// Tempo field: "text", n/m=bpm, "text" n/m=bpm, or bare bpm
+// (quarter-note beats).
+fn parse_tempo(value: &str) -> Option<Event> {
+    let mut rest = value.trim();
+    let mut text = None;
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        text = Some(quoted[..end].to_string());
+        rest = quoted[end + 1..].trim();
+    }
+    if rest.is_empty() {
+        return text.map(|text| Event::Tempo {
+            text: Some(text),
+            duration: None,
+            bpm: None,
+        });
+    }
+    let Some((beat, bpm)) = rest.split_once('=') else {
+        // Bare bpm counts quarter-note beats.
+        let bpm: u32 = rest.parse().ok()?;
+        return Some(Event::Tempo {
+            text,
+            duration: Some(Duration::new(1, 4)),
+            bpm: Some(bpm),
+        });
+    };
+    let duration = parse_fraction(beat.trim())?;
+    let bpm: u32 = bpm.trim().parse().ok()?;
+    Some(Event::Tempo {
+        text,
+        duration: Some(duration),
+        bpm: Some(bpm),
+    })
+}
+
+// Key name: tonic letter, optional #/b, optional mode suffix.
+fn parse_key_name(token: &str) -> Option<(Pitch, Mode)> {
+    let mut chars = token.chars();
+    let letter = chars.next()?;
+    let step = match letter {
+        'C' => Step::C,
+        'D' => Step::D,
+        'E' => Step::E,
+        'F' => Step::F,
+        'G' => Step::G,
+        'A' => Step::A,
+        'B' => Step::B,
+        _ => return None,
+    };
+    let mut rest = chars.as_str();
+    let alter = if let Some(stripped) = rest.strip_prefix('#') {
+        rest = stripped;
+        1
+    } else if let Some(stripped) = rest.strip_prefix('b') {
+        // "Bb" is B flat, but "B" followed by a mode starting with
+        // b does not occur; a lone trailing b is the flat.
+        rest = stripped;
+        -1
+    } else {
+        0
+    };
+    let mode = match rest.to_ascii_lowercase().as_str() {
+        "" | "maj" | "major" | "ion" | "ionian" => Mode::Major,
+        "m" | "min" | "minor" | "aeo" | "aeolian" => Mode::Minor,
+        "dor" | "dorian" => Mode::Dorian,
+        "phr" | "phrygian" => Mode::Phrygian,
+        "lyd" | "lydian" => Mode::Lydian,
+        "mix" | "mixolydian" => Mode::Mixolydian,
+        "loc" | "locrian" => Mode::Locrian,
+        _ => return None,
+    };
+    Some((
+        Pitch {
+            step,
+            alter,
+            octave: 3,
+        },
+        mode,
+    ))
+}
+
+/// Parse an ABC tune (header and body) into the neutral form.
+///
+/// The key signature and accidentals holding within a bar are
+/// resolved into pitch alterations. Header metadata other than
+/// metre, unit length, tempo, and key is read but not represented.
+pub fn parse_abc(source: &str) -> Result<Music, ParseError> {
+    Parser {
+        chars: source.chars().collect(),
+        pos: 0,
+        marks: Vec::new(),
+        unit: Duration::new(1, 8),
+        unit_explicit: false,
+        meter: None,
+        key_alters: HashMap::new(),
+        bar_alters: HashMap::new(),
+        pending: Vec::new(),
+        tuplet: None,
+        next_factor: None,
+        body_started: false,
+        voices: Vec::new(),
+    }
+    .parse()
+}

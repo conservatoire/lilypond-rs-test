@@ -5,7 +5,7 @@
 
 use lilypond::{
     Attachment, ChordNote, Direction, Duration, Event, GraceKind, Mode, Pitch, RepeatKind, Step,
-    parse_music, print_abc, print_music, print_musicxml,
+    parse_abc, parse_music, parse_musicxml, print_abc, print_music, print_musicxml,
 };
 
 // Pitch helper.
@@ -505,4 +505,372 @@ fn musicxml_simultaneous() {
     let xml = print_musicxml(&music).unwrap();
     assert!(xml.contains("<voice>2</voice>"), "{xml}");
     assert!(xml.contains("<backup>"), "{xml}");
+}
+
+#[test]
+// ABC header and body: key signature sharpens F, an explicit
+// accidental holds for the same pitch within the bar and resets at
+// the bar line, unit length scales durations, broken rhythm dots
+// the first note and halves the second.
+fn abc_parse_header_key_accidentals() {
+    let music = parse_abc(
+        "X:1\nT:Example\nM:3/4\nL:1/8\nQ:1/4=120\nK:G\nF ^C C =C | C A>B c' z2 [CEG]2- |\n",
+    )
+    .unwrap();
+    assert_eq!(
+        music.events,
+        vec![
+            Event::Time { num: 3, den: 4 },
+            Event::Tempo {
+                text: None,
+                duration: Some(Duration::new(1, 4)),
+                bpm: Some(120),
+            },
+            Event::Key {
+                pitch: pitch(Step::G, 0, 3),
+                mode: Mode::Major,
+            },
+            note(Step::F, 1, 4, 1, 8),
+            note(Step::C, 1, 4, 1, 8),
+            note(Step::C, 1, 4, 1, 8),
+            note(Step::C, 0, 4, 1, 8),
+            Event::BarCheck,
+            note(Step::C, 0, 4, 1, 8),
+            note(Step::A, 0, 4, 3, 16),
+            note(Step::B, 0, 4, 1, 16),
+            note(Step::C, 0, 6, 1, 8),
+            Event::Rest {
+                duration: Duration::new(1, 4),
+                attachments: Vec::new(),
+            },
+            Event::Chord {
+                notes: vec![
+                    ChordNote {
+                        pitch: pitch(Step::C, 0, 4),
+                        tie: false,
+                    },
+                    ChordNote {
+                        pitch: pitch(Step::E, 0, 4),
+                        tie: false,
+                    },
+                    ChordNote {
+                        pitch: pitch(Step::G, 0, 4),
+                        tie: false,
+                    },
+                ],
+                duration: Duration::new(1, 4),
+                tie: true,
+                attachments: Vec::new(),
+            },
+            Event::BarCheck,
+        ]
+    );
+}
+
+#[test]
+// ABC tuplets, grace notes, slurs, decorations, dynamics, inline
+// fields, and volta repeat with first/second endings. D dorian has
+// no sharps or flats, so F stays natural.
+fn abc_parse_constructs() {
+    let music = parse_abc(
+        "L:1/4\n[K:Ddor] [M:6/8] (3:2:3 C D E {/F}G .A !mf!B (c d) |: e |1 f :| |2 g | a\n",
+    )
+    .unwrap();
+    assert_eq!(
+        music.events[0],
+        Event::Key {
+            pitch: pitch(Step::D, 0, 3),
+            mode: Mode::Dorian,
+        }
+    );
+    assert_eq!(music.events[1], Event::Time { num: 6, den: 8 });
+    assert_eq!(
+        music.events[2],
+        Event::Tuplet {
+            num: 3,
+            den: 2,
+            events: vec![
+                note(Step::C, 0, 4, 1, 4),
+                note(Step::D, 0, 4, 1, 4),
+                note(Step::E, 0, 4, 1, 4),
+            ],
+        }
+    );
+    assert_eq!(
+        music.events[3],
+        Event::Grace {
+            kind: GraceKind::Acciaccatura,
+            events: vec![note(Step::F, 0, 4, 1, 4)],
+        }
+    );
+    assert_eq!(music.events[4], note(Step::G, 0, 4, 1, 4));
+    assert_eq!(
+        music.events[5],
+        Event::Note {
+            pitch: pitch(Step::A, 0, 4),
+            duration: Duration::new(1, 4),
+            tie: false,
+            attachments: vec![Attachment::Articulation {
+                name: "staccato".to_string(),
+                direction: Direction::Neutral,
+            }],
+        }
+    );
+    assert_eq!(
+        music.events[6],
+        Event::Note {
+            pitch: pitch(Step::B, 0, 4),
+            duration: Duration::new(1, 4),
+            tie: false,
+            attachments: vec![Attachment::Dynamic("mf".to_string())],
+        }
+    );
+    match (&music.events[7], &music.events[8]) {
+        (
+            Event::Note {
+                attachments: start, ..
+            },
+            Event::Note {
+                attachments: end, ..
+            },
+        ) => {
+            assert_eq!(*start, vec![Attachment::SlurStart]);
+            assert_eq!(*end, vec![Attachment::SlurEnd]);
+        }
+        other => panic!("expected slurred notes, got {other:?}"),
+    }
+    assert_eq!(
+        music.events[9],
+        Event::Repeat {
+            kind: RepeatKind::Volta,
+            count: 2,
+            events: vec![note(Step::E, 0, 5, 1, 4)],
+            alternatives: vec![
+                vec![note(Step::F, 0, 5, 1, 4)],
+                vec![note(Step::G, 0, 5, 1, 4)],
+            ],
+        }
+    );
+    assert_eq!(music.events[10], Event::BarCheck);
+    assert_eq!(music.events[11], note(Step::A, 0, 5, 1, 4));
+    assert_eq!(music.events.len(), 12);
+}
+
+#[test]
+// LilyPond -> ABC -> neutral round trip is exact for the mapped
+// subset.
+fn abc_round_trip() {
+    for source in [
+        "{ c'4 d'8 e'8 <c' e' g'>2 r4 | cis'4( d'4) cis'2~ cis'2 }",
+        "{ \\clef \"bass\" \\key bes \\major \\time 6/8 \\tempo \"Allegro\" 4 = 120 \\tuplet 3/2 { c'8 d' e' } f'4-. | }",
+        "{ \\repeat volta 2 { c'4 } \\alternative { { d'4 } { e'4 } } | f'4 }",
+        "{ \\acciaccatura f'16 g'4 s2 R1 }",
+        "{ c'4\\mf d'\\< e' f'\\! g'-1 }",
+    ] {
+        let music = parse_music(source).unwrap();
+        let abc = print_abc(&music).unwrap();
+        assert_eq!(
+            parse_abc(&abc).unwrap(),
+            music,
+            "source: {source}, abc: {abc}"
+        );
+    }
+}
+
+#[test]
+// ABC input outside the defined subset is rejected, not dropped.
+fn abc_rejects_unsupported_input() {
+    assert!(parse_abc("K:G\nV:1\nC\nV:2\nE\n").is_err());
+    assert!(parse_abc("K:G\nC\nw: la\n").is_err());
+    assert!(parse_abc("L:1/4\n^H\n").is_err());
+    assert!(parse_abc("K:G exp ^c\nC\n").is_err());
+}
+
+#[test]
+// MusicXML score-partwise input: divisions scale durations,
+// time-modification recovers nominal tuplet durations, tie start is
+// the neutral tie flag, backup with a second voice is simultaneous
+// branches, grace notes carry no duration.
+fn musicxml_parse_constructs() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<score-partwise version="4.0">
+<part-list><score-part id="P1"><part-name>Music</part-name></score-part></part-list>
+<part id="P1">
+<measure number="1">
+<attributes><divisions>6</divisions><key><fifths>1</fifths><mode>major</mode></key><time><beats>3</beats><beat-type>4</beat-type></time><clef><sign>G</sign><line>2</line></clef></attributes>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>6</duration><tie type="start"/><voice>1</voice><type>quarter</type><notations><tied type="start"/></notations></note>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>6</duration><tie type="stop"/><voice>1</voice><type>quarter</type><notations><tied type="stop"/></notations></note>
+<note><grace slash="yes"/><pitch><step>D</step><octave>4</octave></pitch><voice>1</voice><type>16th</type></note>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>6</duration><voice>1</voice><type>quarter</type></note>
+</measure>
+<measure number="2">
+<note><pitch><step>F</step><alter>1</alter><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type="start"/></notations></note>
+<note><pitch><step>G</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification></note>
+<note><pitch><step>A</step><octave>4</octave></pitch><duration>2</duration><voice>1</voice><type>eighth</type><time-modification><actual-notes>3</actual-notes><normal-notes>2</normal-notes></time-modification><notations><tuplet type="stop"/></notations></note>
+<backup><duration>6</duration></backup>
+<note><pitch><step>C</step><octave>3</octave></pitch><duration>18</duration><voice>2</voice><type>half</type><dot/></note>
+</measure>
+</part>
+</score-partwise>
+"#;
+    let music = parse_musicxml(xml).unwrap();
+    assert_eq!(
+        music.events,
+        vec![
+            Event::Key {
+                pitch: pitch(Step::G, 0, 3),
+                mode: Mode::Major,
+            },
+            Event::Time { num: 3, den: 4 },
+            Event::Clef("treble".to_string()),
+            Event::Note {
+                pitch: pitch(Step::C, 0, 4),
+                duration: Duration::new(1, 4),
+                tie: true,
+                attachments: Vec::new(),
+            },
+            note(Step::C, 0, 4, 1, 4),
+            Event::Grace {
+                kind: GraceKind::Acciaccatura,
+                events: vec![note(Step::D, 0, 4, 1, 16)],
+            },
+            note(Step::E, 0, 4, 1, 4),
+            Event::BarCheck,
+            Event::Simultaneous(vec![
+                vec![Event::Tuplet {
+                    num: 3,
+                    den: 2,
+                    events: vec![
+                        note(Step::F, 1, 4, 1, 8),
+                        note(Step::G, 0, 4, 1, 8),
+                        note(Step::A, 0, 4, 1, 8),
+                    ],
+                }],
+                vec![note(Step::C, 0, 3, 3, 4)],
+            ]),
+        ]
+    );
+}
+
+#[test]
+// LilyPond -> MusicXML -> neutral round trip is exact for the
+// mapped subset.
+fn musicxml_round_trip() {
+    for source in [
+        "{ \\key g \\major \\time 3/4 c'4~ c'4 \\tuplet 3/2 { d'8 e' fis' } | }",
+        "{ \\clef \"bass\" \\partial 4 c'4 | d'2. }",
+        "{ \\tempo \"Allegro\" 4 = 120 c'4\\mf( d') e'-. | }",
+        "{ \\repeat volta 2 { c'4 } \\alternative { { d'4 } { e'4 } } f'4 }",
+        "{ \\acciaccatura f'16 g'4 s2 R1 }",
+        "{ << { a'4 } \\\\ { c'2 } >> | d'4 }",
+        "{ <c'~ e'~ g'>2 <c' e' g'>2 \\break d'4 }",
+    ] {
+        let music = parse_music(source).unwrap();
+        let xml = print_musicxml(&music).unwrap();
+        assert_eq!(
+            parse_musicxml(&xml).unwrap(),
+            music,
+            "source: {source}, xml: {xml}"
+        );
+    }
+}
+
+#[test]
+// MusicXML input outside the defined subset is rejected.
+fn musicxml_rejects_unsupported_input() {
+    assert!(parse_musicxml("<score-partwise><part>").is_err());
+    assert!(parse_musicxml("<score-timewise></score-timewise>").is_err());
+    let two_parts = "<score-partwise><part id=\"P1\"><measure number=\"1\"/></part><part id=\"P2\"><measure number=\"1\"/></part></score-partwise>";
+    assert!(parse_musicxml(two_parts).is_err());
+    let transpose = "<score-partwise><part id=\"P1\"><measure number=\"1\"><attributes><transpose><diatonic>1</diatonic></transpose></attributes></measure></part></score-partwise>";
+    assert!(parse_musicxml(transpose).is_err());
+}
+
+#[test]
+// ABC implicit repeat, shorthand triplet, default unit length from
+// metre, minor key, annotation, and bar line variants.
+fn abc_parse_more_constructs() {
+    // No explicit repeat start: repeats from the beginning.
+    let music = parse_abc("L:1/4\nC D :| E\n").unwrap();
+    assert_eq!(
+        music.events[0],
+        Event::Repeat {
+            kind: RepeatKind::Volta,
+            count: 2,
+            events: vec![note(Step::C, 0, 4, 1, 4), note(Step::D, 0, 4, 1, 4)],
+            alternatives: Vec::new(),
+        }
+    );
+    // (3 shorthand, default unit 1/8 in 4/4, minor key.
+    let music = parse_abc("M:4/4\nK:Am\n(3C D E A2 |\n").unwrap();
+    assert_eq!(music.events[0], Event::Time { num: 4, den: 4 });
+    assert_eq!(
+        music.events[1],
+        Event::Key {
+            pitch: pitch(Step::A, 0, 3),
+            mode: Mode::Minor,
+        }
+    );
+    assert_eq!(
+        music.events[2],
+        Event::Tuplet {
+            num: 3,
+            den: 2,
+            events: vec![
+                note(Step::C, 0, 4, 1, 8),
+                note(Step::D, 0, 4, 1, 8),
+                note(Step::E, 0, 4, 1, 8),
+            ],
+        }
+    );
+    assert_eq!(music.events[3], note(Step::A, 0, 4, 1, 4));
+    // Annotation placement and final bar line.
+    let music = parse_abc("L:1/4\n\"^text\"C \"_low\"D |]\n").unwrap();
+    match &music.events[0] {
+        Event::Note { attachments, .. } => assert_eq!(
+            *attachments,
+            vec![Attachment::Text {
+                direction: Direction::Up,
+                text: "text".to_string(),
+            }]
+        ),
+        other => panic!("expected note, got {other:?}"),
+    }
+    assert_eq!(music.events[2], Event::BarLine("|.".to_string()));
+}
+
+#[test]
+// MusicXML repeat count from times, directed articulation, and
+// dorian key round trip through the printer.
+fn musicxml_more_round_trip() {
+    for source in [
+        "{ \\repeat volta 3 { c'4 } d'4 }",
+        "{ c'4^. d'4_- }",
+        "{ \\key d \\dorian \\clef \"alto\" c'4 }",
+        "{ c'4\\< d' e'\\! }",
+    ] {
+        let music = parse_music(source).unwrap();
+        let xml = print_musicxml(&music).unwrap();
+        assert_eq!(
+            parse_musicxml(&xml).unwrap(),
+            music,
+            "source: {source}, xml: {xml}"
+        );
+    }
+}
+
+#[test]
+// Mutual conversion: LilyPond -> ABC -> neutral -> MusicXML ->
+// neutral and the reverse path both preserve the music.
+fn mutual_conversion_round_trip() {
+    let source = "{ \\key g \\major \\time 3/4 c'4( d'8 e'8) fis'4 | \\tuplet 3/2 { g'8 a' b' } c''4~ c''4 }";
+    let music = parse_music(source).unwrap();
+    let via_abc = parse_abc(&print_abc(&music).unwrap()).unwrap();
+    assert_eq!(via_abc, music);
+    let via_abc_xml = parse_musicxml(&print_musicxml(&via_abc).unwrap()).unwrap();
+    assert_eq!(via_abc_xml, music);
+    let via_xml = parse_musicxml(&print_musicxml(&music).unwrap()).unwrap();
+    assert_eq!(via_xml, music);
+    let via_xml_abc = parse_abc(&print_abc(&via_xml).unwrap()).unwrap();
+    assert_eq!(via_xml_abc, music);
 }
