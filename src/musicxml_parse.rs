@@ -798,7 +798,16 @@ impl Interpreter {
                     self.emit_context(Event::Clef(name));
                 }
                 "transpose" => {
-                    return Err(Self::error("MusicXML transposition is undefined"));
+                    // Zero transposition is no transposition;
+                    // a real transposition needs a written/
+                    // sounding pitch distinction, undefined here.
+                    let nonzero = ["diatonic", "chromatic", "octave-change"]
+                        .iter()
+                        .any(|name| child.child_int(name).is_some_and(|value| value != 0))
+                        || child.child("double").is_some();
+                    if nonzero {
+                        return Err(Self::error("MusicXML transposition is undefined"));
+                    }
                 }
                 "measure-style" => {
                     if let Some(count) = child.child_int("multiple-rest") {
@@ -897,6 +906,33 @@ impl Interpreter {
                             }
                         };
                         items.push(Item::Ottava(octaves));
+                    }
+                    // Dashes/bracket spans; continue is a span
+                    // interior marker, no event.
+                    "dashes" | "bracket" => {
+                        let number = child
+                            .attr("number")
+                            .and_then(|value| value.parse::<u32>().ok());
+                        let line_end = child.attr("line-end").map(str::to_string);
+                        let attachment = match (child.name.as_str(), child.attr("type")) {
+                            (_, Some("continue")) => None,
+                            ("dashes", Some("start")) => Some(Attachment::DashesStart { number }),
+                            ("dashes", Some("stop")) => Some(Attachment::DashesEnd { number }),
+                            ("bracket", Some("start")) => {
+                                Some(Attachment::BracketStart { number, line_end })
+                            }
+                            ("bracket", Some("stop")) => {
+                                Some(Attachment::BracketEnd { number, line_end })
+                            }
+                            _ => {
+                                return Err(Self::error(
+                                    "unsupported dashes/bracket type is undefined",
+                                ));
+                            }
+                        };
+                        if let Some(attachment) = attachment {
+                            items.push(Item::Attach(attachment));
+                        }
                     }
                     "rehearsal" => items.push(Item::Attach(Attachment::Text {
                         direction: text_direction,

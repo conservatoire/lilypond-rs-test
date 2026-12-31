@@ -9,7 +9,9 @@
 // grace notes, decorations and !...! symbols, dynamics and
 // hairpins, annotations, broken rhythm > <, bar lines, U: symbol
 // redefinition, extended trill !trill(! .. !trill)!, volta
-// repeats with endings, and comments. Multiple voices, lyrics,
+// repeats with endings, m: macros, & voice overlay as
+// simultaneous branches, I:linebreak symbols, and comments.
+// Multiple voices, lyrics,
 // explicit key signatures, and transposition are errors rather
 // than silently dropped; they are undefined in the neutral form.
 
@@ -50,6 +52,17 @@ struct Parser {
     // previous s: line, and the start of an adjacent s: stack.
     symbol_cursor: usize,
     symbol_stack_start: Option<usize>,
+    // m: macros: pattern chars to replacement chars.
+    macros: Vec<(Vec<char>, Vec<char>)>,
+    // Macro expansion count, bounded against recursive macros.
+    macro_expansions: usize,
+    // I:linebreak symbol character, when one is declared.
+    linebreak_char: Option<char>,
+    // & overlay branches collected so far in the current bar,
+    // and the marks index where the current branch segment
+    // starts.
+    overlay_branches: Option<Vec<Vec<Event>>>,
+    overlay_segment_start: usize,
 }
 
 impl Parser {
@@ -816,7 +829,9 @@ impl Parser {
                 }
             }
             // Metadata fields are read, not represented.
-            'T' | 'C' | 'O' | 'R' | 'A' | 'B' | 'D' | 'F' | 'G' | 'H' | 'N' | 'S' | 'Z' | 'I' => {}
+            'T' | 'C' | 'O' | 'R' | 'A' | 'B' | 'D' | 'F' | 'G' | 'H' | 'N' | 'S' | 'Z' => {}
+            'I' => self.instruction_field(value)?,
+            'm' => self.macro_field(value)?,
             'M' => {
                 if value == "none" {
                     self.meter = None;
@@ -859,6 +874,154 @@ impl Parser {
             }
             _ => return Err(self.error(&format!("unsupported ABC field {letter}:"))),
         }
+        Ok(())
+    }
+
+    // I: instruction field. Only linebreak is represented:
+    // `I:linebreak $` makes $ a line-break symbol in the body,
+    // `<none>` declares no symbol, and `<EOL>` is the default
+    // typesetting break, which is not a neutral event. Other
+    // instructions are read, not represented.
+    fn instruction_field(&mut self, value: &str) -> Result<(), ParseError> {
+        if let Some(rest) = value.strip_prefix("linebreak") {
+            let rest = rest.trim();
+            match rest {
+                "<none>" | "<EOL>" | "" => self.linebreak_char = None,
+                _ => {
+                    let mut chars = rest.chars();
+                    let symbol = chars.next().unwrap();
+                    if chars.next().is_some() || symbol.is_ascii_alphanumeric() {
+                        return Err(self.error("invalid I:linebreak symbol"));
+                    }
+                    self.linebreak_char = Some(symbol);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // m: macro field: `m: ~g2 = {g}g2` replaces the pattern
+    // with the replacement wherever it occurs in the body.
+    // A later definition of the same pattern replaces it.
+    fn macro_field(&mut self, value: &str) -> Result<(), ParseError> {
+        let (pattern, replacement) = value
+            .split_once('=')
+            .ok_or_else(|| self.error("invalid m: field"))?;
+        let pattern = pattern.trim();
+        let replacement = replacement.trim();
+        if pattern.is_empty() || pattern.chars().any(char::is_whitespace) {
+            return Err(self.error("m: pattern must be one token"));
+        }
+        if replacement.is_empty() {
+            return Err(self.error("m: replacement must not be empty"));
+        }
+        let pattern: Vec<char> = pattern.chars().collect();
+        self.macros.retain(|(existing, _)| *existing != pattern);
+        self.macros.push((pattern, replacement.chars().collect()));
+        Ok(())
+    }
+
+    // Expand one macro at the current position, longest pattern
+    // first. True when a macro expanded.
+    fn expand_macro(&mut self) -> Result<bool, ParseError> {
+        let matched = self
+            .macros
+            .iter()
+            .filter(|(pattern, _)| self.chars[self.pos..].starts_with(pattern))
+            .max_by_key(|(pattern, _)| pattern.len())
+            .map(|(pattern, replacement)| (pattern.len(), replacement.clone()));
+        let Some((length, replacement)) = matched else {
+            return Ok(false);
+        };
+        self.macro_expansions += 1;
+        if self.macro_expansions > 10_000 {
+            return Err(self.error("ABC macro expansion limit exceeded"));
+        }
+        self.chars.splice(self.pos..self.pos + length, replacement);
+        Ok(true)
+    }
+
+    // Events of a marks segment, which must hold plain events
+    // only (no repeat or ending marks inside an overlay).
+    fn segment_events(&self, start: usize) -> Result<Vec<Event>, ParseError> {
+        self.marks[start..]
+            .iter()
+            .map(|mark| match mark {
+                Mark::Event(event) => Ok(event.clone()),
+                _ => Err(self.error("repeat or ending inside ABC overlay is undefined")),
+            })
+            .collect()
+    }
+
+    // & voice overlay: the music since the last bar line (or
+    // context events) becomes one simultaneous branch and the
+    // following music, up to the bar line, another. A second &
+    // adds a third branch.
+    fn overlay(&mut self) -> Result<(), ParseError> {
+        self.flush_tuplet();
+        if !self.pending.is_empty() {
+            return Err(self.error("decoration before ABC overlay &"));
+        }
+        if self.overlay_branches.is_none() {
+            let mut start = self
+                .marks
+                .iter()
+                .rposition(|mark| {
+                    !matches!(mark, Mark::Event(_))
+                        || matches!(mark, Mark::Event(Event::BarCheck | Event::BarLine(_)))
+                })
+                .map_or(0, |index| index + 1);
+            // Leading context stays outside the overlay.
+            while matches!(
+                self.marks.get(start),
+                Some(Mark::Event(
+                    Event::Clef(_)
+                        | Event::Key { .. }
+                        | Event::Time { .. }
+                        | Event::Tempo { .. }
+                        | Event::Partial(_)
+                ))
+            ) {
+                start += 1;
+            }
+            let branch = self.segment_events(start)?;
+            if branch.is_empty() {
+                return Err(self.error("ABC overlay & with no preceding music"));
+            }
+            self.marks.truncate(start);
+            self.overlay_branches = Some(vec![branch]);
+        } else {
+            let branch = self.segment_events(self.overlay_segment_start)?;
+            if branch.is_empty() {
+                return Err(self.error("ABC overlay & with empty branch"));
+            }
+            self.marks.truncate(self.overlay_segment_start);
+            if let Some(branches) = &mut self.overlay_branches {
+                branches.push(branch);
+            }
+        }
+        self.overlay_segment_start = self.marks.len();
+        Ok(())
+    }
+
+    // Close an open overlay at a bar line, field line, or the
+    // end of the tune, emitting simultaneous branches.
+    fn finalize_overlay(&mut self) -> Result<(), ParseError> {
+        if self.overlay_branches.is_none() {
+            return Ok(());
+        }
+        self.flush_tuplet();
+        if !self.pending.is_empty() {
+            return Err(self.error("decoration at end of ABC overlay branch"));
+        }
+        let branch = self.segment_events(self.overlay_segment_start)?;
+        if branch.is_empty() {
+            return Err(self.error("ABC overlay with empty last branch"));
+        }
+        self.marks.truncate(self.overlay_segment_start);
+        let mut branches = self.overlay_branches.take().unwrap();
+        branches.push(branch);
+        self.marks.push(Mark::Event(Event::Simultaneous(branches)));
         Ok(())
     }
 
@@ -980,6 +1143,9 @@ impl Parser {
                 .map(|event| match event {
                     Event::Note { .. } | Event::Chord { .. } => 1,
                     Event::Tuplet { events, .. } => count(events),
+                    Event::Simultaneous(branches) => {
+                        branches.iter().map(|branch| count(branch)).sum()
+                    }
                     _ => 0,
                 })
                 .sum()
@@ -1003,6 +1169,13 @@ impl Parser {
                     Event::Tuplet { events, .. } => {
                         if let Some(found) = scan(events, index, from) {
                             return Some(found);
+                        }
+                    }
+                    Event::Simultaneous(branches) => {
+                        for branch in branches {
+                            if let Some(found) = scan(branch, index, from) {
+                                return Some(found);
+                            }
                         }
                     }
                     Event::BarCheck | Event::BarLine(_) if *index >= from => {
@@ -1044,6 +1217,13 @@ impl Parser {
                     Event::Tuplet { events, .. } => {
                         if attach(events, index, target, attachment) {
                             return true;
+                        }
+                    }
+                    Event::Simultaneous(branches) => {
+                        for branch in branches {
+                            if attach(branch, index, target, attachment) {
+                                return true;
+                            }
                         }
                     }
                     _ => {}
@@ -1105,9 +1285,21 @@ impl Parser {
             };
             // Field line: letter followed by ':'.
             if c.is_ascii_alphabetic() && self.peek2() == Some(':') {
+                self.finalize_overlay()?;
                 self.pos += 2;
                 let value = self.field_value(false);
                 self.field(c, &value)?;
+                continue;
+            }
+            // m: macro expansion at the current position.
+            if self.expand_macro()? {
+                continue;
+            }
+            // I:linebreak symbol is a line break event.
+            if self.linebreak_char == Some(c) {
+                self.finalize_overlay()?;
+                self.pos += 1;
+                self.emit_context(Event::LineBreak);
                 continue;
             }
             // U: redefined symbol replaces its built-in meaning.
@@ -1131,6 +1323,10 @@ impl Parser {
                     }
                     self.pos += 1;
                     self.field(letter, &value)?;
+                }
+                '&' => {
+                    self.pos += 1;
+                    self.overlay()?;
                 }
                 '{' => self.grace()?,
                 '(' => {
@@ -1170,6 +1366,10 @@ impl Parser {
                     }
                 }
                 '|' | ':' | '[' => {
+                    // A bar line (not a chord) closes an overlay.
+                    if c != '[' || self.peek2().is_some_and(|n| n.is_ascii_digit()) {
+                        self.finalize_overlay()?;
+                    }
                     if !self.barline()? && !self.note_like()? {
                         return Err(self.error("unexpected character in ABC body"));
                     }
@@ -1181,6 +1381,7 @@ impl Parser {
                 }
             }
         }
+        self.finalize_overlay()?;
         self.flush_tuplet();
         if !self.pending.is_empty() {
             return Err(self.error("decoration with no following note"));
@@ -1361,6 +1562,11 @@ pub fn parse_abc(source: &str) -> Result<Music, ParseError> {
         user_symbols: HashMap::new(),
         symbol_cursor: 0,
         symbol_stack_start: None,
+        macros: Vec::new(),
+        macro_expansions: 0,
+        linebreak_char: None,
+        overlay_branches: None,
+        overlay_segment_start: 0,
     }
     .parse()
 }

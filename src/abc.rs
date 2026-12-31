@@ -135,6 +135,12 @@ impl Abc {
                 Attachment::PedalStart | Attachment::PedalEnd => {
                     return Err(Self::error("pedal has no ABC mapping"));
                 }
+                Attachment::DashesStart { .. }
+                | Attachment::DashesEnd { .. }
+                | Attachment::BracketStart { .. }
+                | Attachment::BracketEnd { .. } => {
+                    return Err(Self::error("dashes/bracket span has no ABC mapping"));
+                }
                 Attachment::TrillStart => out.push_str("!trill(!"),
                 Attachment::TrillEnd => out.push_str("!trill)!"),
                 Attachment::CrescendoStart => out.push_str("!<(!"),

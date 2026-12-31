@@ -517,6 +517,28 @@ impl Xml {
                     "<direction placement=\"below\"><direction-type><pedal type=\"stop\"/></direction-type></direction>"
                         .to_string(),
                 ),
+                // Dashes and bracket spans as direction types.
+                Attachment::DashesStart { number } => Some(span_direction(
+                    "dashes",
+                    "start",
+                    *number,
+                    None,
+                )),
+                Attachment::DashesEnd { number } => {
+                    Some(span_direction("dashes", "stop", *number, None))
+                }
+                Attachment::BracketStart { number, line_end } => Some(span_direction(
+                    "bracket",
+                    "start",
+                    *number,
+                    line_end.as_deref(),
+                )),
+                Attachment::BracketEnd { number, line_end } => Some(span_direction(
+                    "bracket",
+                    "stop",
+                    *number,
+                    line_end.as_deref(),
+                )),
                 Attachment::Text { direction, text } => {
                     let placement = match direction {
                         Direction::Down => "below",
@@ -954,6 +976,22 @@ fn key_alters(pitch: Pitch, mode: Mode) -> HashMap<Step, i32> {
         }
     }
     alters
+}
+
+// Dashes/bracket direction element.
+fn span_direction(
+    kind: &str,
+    span_type: &str,
+    number: Option<u32>,
+    line_end: Option<&str>,
+) -> String {
+    let number = number.map_or(String::new(), |n| format!(" number=\"{n}\""));
+    let line_end = line_end.map_or(String::new(), |kind| {
+        format!(" line-end=\"{}\"", escape_xml(kind))
+    });
+    format!(
+        "<direction placement=\"above\"><direction-type><{kind} type=\"{span_type}\"{number}{line_end}/></direction-type></direction>"
+    )
 }
 
 // Escape XML text.

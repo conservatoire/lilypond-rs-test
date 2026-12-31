@@ -790,6 +790,12 @@ fn musicxml_rejects_unsupported_input() {
     assert!(parse_musicxml(two_parts).is_err());
     let transpose = "<score-partwise><part id=\"P1\"><measure number=\"1\"><attributes><transpose><diatonic>1</diatonic></transpose></attributes></measure></part></score-partwise>";
     assert!(parse_musicxml(transpose).is_err());
+    // Zero transposition is no transposition and is accepted;
+    // figured bass stays an explicit error (no neutral form).
+    let zero = "<score-partwise><part id=\"P1\"><measure number=\"1\"><attributes><transpose><diatonic>0</diatonic><chromatic>0</chromatic></transpose></attributes></measure></part></score-partwise>";
+    assert!(parse_musicxml(zero).is_ok());
+    let figured = "<score-partwise><part id=\"P1\"><measure number=\"1\"><figured-bass><figure><figure-number>6</figure-number></figure><duration>1</duration></figured-bass></measure></part></score-partwise>";
+    assert!(parse_musicxml(figured).is_err());
 }
 
 #[test]
@@ -1063,7 +1069,8 @@ fn musicxml_direction_words_and_cue() {
 <direction><direction-type><dashes type="start"/></direction-type></direction>
 <note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
 </measure></part></score-partwise>"#;
-    assert!(parse_musicxml(dashes).is_err());
+    // Dashes is a span attachment now, not an error.
+    assert!(parse_musicxml(dashes).is_ok());
 }
 
 #[test]
@@ -1309,4 +1316,107 @@ fn pedal_and_ottava() {
         "<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><lyric><text>la</text></lyric></note>"
     ))
     .is_err());
+}
+
+#[test]
+// MusicXML dashes and bracket directions are span attachments
+// with number and line-end preserved; continue is an interior
+// marker. They round-trip in MusicXML and in the literal
+// LilyPond span form, and are ABC conversion errors.
+fn dashes_and_bracket_spans() {
+    let xml = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
+<attributes><divisions>1</divisions></attributes>
+<direction><direction-type><dashes type="start" number="2"/></direction-type></direction>
+<direction><direction-type><bracket type="start" line-end="down"/></direction-type></direction>
+<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+<direction><direction-type><dashes type="continue" number="2"/></direction-type></direction>
+<note><pitch><step>D</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+<direction><direction-type><dashes type="stop" number="2"/></direction-type></direction>
+<direction><direction-type><bracket type="stop" line-end="up"/></direction-type></direction>
+<note><pitch><step>E</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
+</measure></part></score-partwise>"#;
+    let music = parse_musicxml(xml).unwrap();
+    let attachments: Vec<Vec<Attachment>> = music
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Note { attachments, .. } => Some(attachments.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attachments,
+        vec![
+            vec![
+                Attachment::DashesStart { number: Some(2) },
+                Attachment::BracketStart {
+                    number: None,
+                    line_end: Some("down".to_string()),
+                },
+            ],
+            vec![],
+            vec![
+                Attachment::DashesEnd { number: Some(2) },
+                Attachment::BracketEnd {
+                    number: None,
+                    line_end: Some("up".to_string()),
+                },
+            ],
+        ]
+    );
+    assert_eq!(
+        parse_musicxml(&print_musicxml(&music).unwrap()).unwrap(),
+        music
+    );
+    assert_eq!(parse_music(&print_music(&music)).unwrap(), music);
+    assert!(print_abc(&music).is_err());
+}
+
+#[test]
+// ABC m: macros replace a pattern in the body, & overlays the
+// following music on the music since the last bar line as
+// simultaneous branches, and I:linebreak declares a line-break
+// symbol. Empty overlay branches and recursive macros error.
+fn abc_macro_overlay_linebreak() {
+    // Macro from the ABC standard's shape: ~g2 is a grace note
+    // plus a half note, expanded at each use.
+    let macroed = parse_abc("X:1\nL:1/4\nm: ~g2 = {g}g2\nK:C\n~g2 ~g2 |\n").unwrap();
+    let plain = parse_abc("X:1\nL:1/4\nK:C\n{g}g2 {g}g2 |\n").unwrap();
+    assert_eq!(macroed, plain);
+    // A later definition replaces an earlier one.
+    let redefined = parse_abc("X:1\nL:1/4\nm: ~g2 = {g}g2\nm: ~g2 = g2\nK:C\n~g2 |\n").unwrap();
+    assert_eq!(redefined, parse_abc("X:1\nL:1/4\nK:C\ng2 |\n").unwrap());
+    assert!(parse_abc("X:1\nm: ~g2 =\nK:C\nC |\n").is_err());
+    assert!(parse_abc("X:1\nL:1/4\nm: ~g2 = ~g2\nK:C\n~g2 |\n").is_err());
+    // Overlay: E G sounds with C D; context stays outside.
+    let overlay = parse_abc("X:1\nL:1/4\nK:C\nC D & E G | A |\n").unwrap();
+    let simultaneous = overlay
+        .events
+        .iter()
+        .find(|event| matches!(event, Event::Simultaneous(_)))
+        .expect("overlay branches");
+    let Event::Simultaneous(branches) = simultaneous else {
+        unreachable!()
+    };
+    assert_eq!(branches.len(), 2);
+    assert_eq!(branches[0].len(), 2);
+    assert_eq!(branches[1].len(), 2);
+    // Overlay round-trips through LilyPond and MusicXML.
+    assert_eq!(parse_music(&print_music(&overlay)).unwrap(), overlay);
+    assert_eq!(
+        parse_musicxml(&print_musicxml(&overlay).unwrap()).unwrap(),
+        overlay
+    );
+    // Three branches with a second &.
+    let three = parse_abc("X:1\nL:1/4\nK:C\nC & E & G |\n").unwrap();
+    assert!(matches!(
+        three.events.iter().find(|e| matches!(e, Event::Simultaneous(_))),
+        Some(Event::Simultaneous(branches)) if branches.len() == 3
+    ));
+    assert!(parse_abc("X:1\nL:1/4\nK:C\n& E |\n").is_err());
+    assert!(parse_abc("X:1\nL:1/4\nK:C\nC & |\n").is_err());
+    // I:linebreak $ makes $ a line break; <none> removes it.
+    let broken = parse_abc("X:1\nL:1/4\nI:linebreak $\nK:C\nC D $ E |\n").unwrap();
+    assert!(broken.events.contains(&Event::LineBreak));
+    assert!(parse_abc("X:1\nL:1/4\nI:linebreak <none>\nK:C\nC $ E |\n").is_err());
 }

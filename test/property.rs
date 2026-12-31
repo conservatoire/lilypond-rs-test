@@ -379,12 +379,13 @@ fn featured_note(rng: &mut Rng, attachments: Vec<Attachment>) -> Event {
 
 // One extended feature per case, rotating by seed: simultaneous
 // branches, beams, phrasing slurs, directed articulations, bar
-// line kinds, partial, extended trill, breaks. Some features are
-// exact in only two formats; the known losses are pinned below.
+// line kinds, partial, extended trill, breaks, sustain pedal,
+// octave shift. Some features are exact in only two formats;
+// the known losses are pinned below.
 fn generate_extended(seed: u64) -> Music {
     let mut rng = Rng(seed | 1);
     let plain = |rng: &mut Rng| featured_note(rng, Vec::new());
-    let events = match seed % 8 {
+    let events = match seed % 10 {
         0 => vec![
             Event::Simultaneous(vec![
                 vec![plain(&mut rng), plain(&mut rng)],
@@ -425,7 +426,7 @@ fn generate_extended(seed: u64) -> Music {
         ],
         4 => vec![
             plain(&mut rng),
-            Event::BarLine(["||", "|.", ".|", "|"][(seed / 8 % 4) as usize].to_string()),
+            Event::BarLine(["||", "|.", ".|", "|"][(seed / 10 % 4) as usize].to_string()),
             plain(&mut rng),
         ],
         5 => vec![
@@ -443,13 +444,28 @@ fn generate_extended(seed: u64) -> Music {
             Event::BarCheck,
             plain(&mut rng),
         ],
-        _ => vec![
+        7 => vec![
             plain(&mut rng),
-            if seed % 16 < 8 {
+            if seed % 20 < 10 {
                 Event::LineBreak
             } else {
                 Event::PageBreak
             },
+            plain(&mut rng),
+        ],
+        8 => vec![
+            featured_note(&mut rng, vec![Attachment::PedalStart]),
+            plain(&mut rng),
+            featured_note(&mut rng, vec![Attachment::PedalEnd]),
+            Event::BarCheck,
+            plain(&mut rng),
+        ],
+        _ => vec![
+            Event::Ottava(*rng.pick(&[1, -1, 2, -2])),
+            plain(&mut rng),
+            plain(&mut rng),
+            Event::Ottava(0),
+            Event::BarCheck,
             plain(&mut rng),
         ],
     };
@@ -514,9 +530,10 @@ fn expected_after(music: &Music, abc: bool) -> Music {
 #[test]
 // Extended features round-trip exactly in LilyPond, and in ABC
 // and MusicXML up to the documented known losses. Simultaneous
-// branches are an ABC conversion error, not a silent drop.
+// branches, pedal, and ottava are ABC conversion errors, not
+// silent drops.
 fn extended_round_trips() {
-    for seed in 1..=160u64 {
+    for seed in 1..=200u64 {
         let music = generate_extended(seed.wrapping_mul(0x2545_F491_4F6C_DD1D));
         let lily = print_music(&music);
         assert_eq!(
@@ -530,8 +547,14 @@ fn extended_round_trips() {
             expected_after(&music, false),
             "seed {seed}, musicxml: {xml}"
         );
-        if seed % 8 == 0 {
-            assert!(print_abc(&music).is_err(), "seed {seed}, abc simultaneous");
+        // Feature rotation uses the hashed seed given to the
+        // generator, not the loop seed.
+        let feature = seed.wrapping_mul(0x2545_F491_4F6C_DD1D) % 10;
+        if matches!(feature, 0 | 8 | 9) {
+            assert!(
+                print_abc(&music).is_err(),
+                "seed {seed}, abc unrepresentable"
+            );
         } else {
             let abc = print_abc(&music).unwrap();
             assert_eq!(
@@ -540,5 +563,95 @@ fn extended_round_trips() {
                 "seed {seed}, abc: {abc}"
             );
         }
+    }
+}
+
+#[test]
+// ABC symbol lines generated against independently built
+// neutral music: decorations and annotations in an s: line
+// align on the preceding notes in order, * skips a note, and
+// a second adjacent s: line stacks on the same notes.
+fn symbol_line_alignment() {
+    const LETTERS: [(char, Step); 7] = [
+        ('C', Step::C),
+        ('D', Step::D),
+        ('E', Step::E),
+        ('F', Step::F),
+        ('G', Step::G),
+        ('A', Step::A),
+        ('B', Step::B),
+    ];
+    // Decoration name to neutral attachment, per the ABC
+    // standard's decoration list.
+    let decoration = |name: &str| match name {
+        "pp" | "f" => Attachment::Dynamic(name.to_string()),
+        "accent" | "trill" | "fermata" => Attachment::Articulation {
+            name: name.to_string(),
+            direction: Direction::Neutral,
+        },
+        _ => unreachable!(),
+    };
+    for seed in 1..=120u64 {
+        let mut rng = Rng(seed.wrapping_mul(0xA24B_AED4_963E_E407) | 1);
+        let count = 3 + rng.below(4) as usize;
+        let mut body = String::new();
+        let mut first_line = String::new();
+        let mut second_line = String::new();
+        let mut expected: Vec<Event> = vec![Event::Key {
+            pitch: Pitch {
+                step: Step::C,
+                alter: 0,
+                octave: 3,
+            },
+            mode: Mode::Major,
+        }];
+        for _ in 0..count {
+            let (letter, step) = *rng.pick(&LETTERS);
+            body.push(letter);
+            body.push(' ');
+            let mut attachments = Vec::new();
+            // First s: line: decoration, annotation, or skip.
+            match rng.below(3) {
+                0 => {
+                    let name = *rng.pick(&["pp", "f", "accent", "trill", "fermata"]);
+                    first_line.push_str(&format!("!{name}! "));
+                    attachments.push(decoration(name));
+                }
+                1 => {
+                    let text = *rng.pick(&["C", "Am", "G7", "dolce"]);
+                    first_line.push_str(&format!("\"{text}\" "));
+                    attachments.push(Attachment::Text {
+                        direction: Direction::Neutral,
+                        text: text.to_string(),
+                    });
+                }
+                _ => first_line.push_str("* "),
+            }
+            // Second s: line stacks on the same notes.
+            if rng.chance(1, 2) {
+                let name = *rng.pick(&["accent", "fermata"]);
+                second_line.push_str(&format!("!{name}! "));
+                attachments.push(decoration(name));
+            } else {
+                second_line.push_str("* ");
+            }
+            expected.push(Event::Note {
+                pitch: Pitch {
+                    step,
+                    alter: 0,
+                    octave: 4,
+                },
+                duration: Duration::new(1, 4),
+                tie: false,
+                attachments,
+            });
+        }
+        expected.push(Event::BarCheck);
+        let source = format!("X:1\nL:1/4\nK:C\n{body}|\ns: {first_line}\ns: {second_line}\n");
+        assert_eq!(
+            parse_abc(&source).unwrap(),
+            Music { events: expected },
+            "seed {seed}, abc: {source}"
+        );
     }
 }

@@ -153,6 +153,27 @@ pub enum Attachment {
     /// Sustain pedal up: LilyPond `\sustainOff`, MusicXML
     /// pedal type=stop.
     PedalEnd,
+    /// Dashed line span start: MusicXML dashes type=start.
+    /// LilyPond and ABC have no dashes notation; canonical
+    /// printing writes it literally as `\dashesStart`.
+    DashesStart {
+        number: Option<u32>,
+    },
+    /// Dashed line span end: MusicXML dashes type=stop.
+    DashesEnd {
+        number: Option<u32>,
+    },
+    /// Bracket span start: MusicXML bracket type=start, with
+    /// its line-end kind when given.
+    BracketStart {
+        number: Option<u32>,
+        line_end: Option<String>,
+    },
+    /// Bracket span end: MusicXML bracket type=stop.
+    BracketEnd {
+        number: Option<u32>,
+        line_end: Option<String>,
+    },
     /// Named articulation or ornament, e.g. `staccato`, `fermata`.
     Articulation {
         name: String,

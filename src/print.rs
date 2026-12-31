@@ -85,6 +85,15 @@ fn print_attachment(attachment: &Attachment) -> String {
         Attachment::TrillEnd => "\\stopTrillSpan".to_string(),
         Attachment::PedalStart => "\\sustainOn".to_string(),
         Attachment::PedalEnd => "\\sustainOff".to_string(),
+        // Span attachments with no LilyPond form print literally.
+        Attachment::DashesStart { number } => print_span("dashesStart", *number, None),
+        Attachment::DashesEnd { number } => print_span("dashesEnd", *number, None),
+        Attachment::BracketStart { number, line_end } => {
+            print_span("bracketStart", *number, line_end.as_deref())
+        }
+        Attachment::BracketEnd { number, line_end } => {
+            print_span("bracketEnd", *number, line_end.as_deref())
+        }
         Attachment::CrescendoStart => "\\<".to_string(),
         Attachment::DecrescendoStart => "\\>".to_string(),
         Attachment::HairpinEnd => "\\!".to_string(),
@@ -116,6 +125,19 @@ fn print_attachment(attachment: &Attachment) -> String {
             }
         }
     }
+}
+
+// Literal span attachment: name, optional #number, optional
+// quoted line-end kind.
+fn print_span(name: &str, number: Option<u32>, line_end: Option<&str>) -> String {
+    let mut out = format!("\\{name}");
+    if let Some(number) = number {
+        out.push_str(&format!("#{number}"));
+    }
+    if let Some(line_end) = line_end {
+        out.push_str(&format!("\"{}\"", escape_string(line_end)));
+    }
+    out
 }
 
 // Escape a quoted string.

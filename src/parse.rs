@@ -767,6 +767,16 @@ impl Parser<'_> {
                     Some(name) if name == "sustainOff" => {
                         attachments.push(Attachment::PedalEnd);
                     }
+                    // Literal span forms from MusicXML dashes
+                    // and bracket directions.
+                    Some(name)
+                        if matches!(
+                            name.as_str(),
+                            "dashesStart" | "dashesEnd" | "bracketStart" | "bracketEnd"
+                        ) =>
+                    {
+                        attachments.push(self.parse_span(&name)?);
+                    }
                     Some(name) if ARTICULATIONS.contains(&name.as_str()) => {
                         attachments.push(Attachment::Articulation {
                             name,
@@ -786,6 +796,27 @@ impl Parser<'_> {
             }
         }
         Ok((tie, attachments))
+    }
+
+    // Span suffix: optional #number, optional quoted line-end.
+    fn parse_span(&mut self, name: &str) -> Result<Attachment, ParseError> {
+        let number = if self.bytes.get(self.pos) == Some(&b'#') {
+            self.pos += 1;
+            Some(self.parse_uint()?)
+        } else {
+            None
+        };
+        let line_end = if self.bytes.get(self.pos) == Some(&b'"') {
+            Some(self.parse_string()?)
+        } else {
+            None
+        };
+        Ok(match name {
+            "dashesStart" => Attachment::DashesStart { number },
+            "dashesEnd" => Attachment::DashesEnd { number },
+            "bracketStart" => Attachment::BracketStart { number, line_end },
+            _ => Attachment::BracketEnd { number, line_end },
+        })
     }
 
     // Script after -, ^, or _: articulation symbol/name, fingering,
