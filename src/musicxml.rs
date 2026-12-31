@@ -415,6 +415,25 @@ impl Xml {
             Event::Simultaneous(branches) => {
                 self.simultaneous(branches, scale, depth)?;
             }
+            Event::Ottava(octaves) => {
+                // 8va is printed above sounding pitch, so the
+                // shift direction is down; 8vb is up; 0 stops.
+                let (kind, size) = match octaves {
+                    1 => ("down", 8),
+                    2 => ("down", 15),
+                    -1 => ("up", 8),
+                    -2 => ("up", 15),
+                    0 => ("stop", 8),
+                    _ => {
+                        return Err(Self::error(&format!(
+                            "ottava {octaves} has no MusicXML mapping"
+                        )));
+                    }
+                };
+                self.push(format!(
+                    "<direction placement=\"above\"><direction-type><octave-shift type=\"{kind}\" size=\"{size}\"/></direction-type></direction>"
+                ));
+            }
             Event::LineBreak => {
                 self.push("<print new-system=\"yes\"/>".to_string());
             }
@@ -488,6 +507,14 @@ impl Xml {
                 ),
                 Attachment::HairpinEnd => Some(
                     "<direction placement=\"below\"><direction-type><wedge type=\"stop\"/></direction-type></direction>"
+                        .to_string(),
+                ),
+                Attachment::PedalStart => Some(
+                    "<direction placement=\"below\"><direction-type><pedal type=\"start\"/></direction-type></direction>"
+                        .to_string(),
+                ),
+                Attachment::PedalEnd => Some(
+                    "<direction placement=\"below\"><direction-type><pedal type=\"stop\"/></direction-type></direction>"
                         .to_string(),
                 ),
                 Attachment::Text { direction, text } => {

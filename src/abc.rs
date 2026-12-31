@@ -132,6 +132,9 @@ impl Abc {
                         }
                     }
                 }
+                Attachment::PedalStart | Attachment::PedalEnd => {
+                    return Err(Self::error("pedal has no ABC mapping"));
+                }
                 Attachment::TrillStart => out.push_str("!trill(!"),
                 Attachment::TrillEnd => out.push_str("!trill)!"),
                 Attachment::CrescendoStart => out.push_str("!<(!"),
@@ -395,6 +398,9 @@ impl Abc {
             }
             Event::Simultaneous(_) => {
                 return Err(Self::error("simultaneous branches have no ABC mapping yet"));
+            }
+            Event::Ottava(_) => {
+                return Err(Self::error("octave shift has no ABC mapping"));
             }
             Event::LineBreak | Event::PageBreak => {
                 self.out.push('\n');

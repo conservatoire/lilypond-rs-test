@@ -829,6 +829,7 @@ impl Interpreter {
         enum Item {
             Attach(Attachment),
             Words(String),
+            Ottava(i32),
         }
         let mut items: Vec<Item> = Vec::new();
         let mut metronome: Option<(Duration, u32)> = None;
@@ -871,6 +872,32 @@ impl Interpreter {
                         name: child.name.clone(),
                         direction: Direction::Neutral,
                     })),
+                    "pedal" => items.push(Item::Attach(match child.attr("type") {
+                        Some("start") => Attachment::PedalStart,
+                        Some("stop") => Attachment::PedalEnd,
+                        // change/discontinue/resume and sostenuto
+                        // have no neutral form yet.
+                        _ => {
+                            return Err(Self::error("unsupported pedal type is undefined"));
+                        }
+                    })),
+                    "octave-shift" => {
+                        let size: i32 = child
+                            .attr("size")
+                            .and_then(|size| size.parse().ok())
+                            .unwrap_or(8);
+                        let octaves = match (child.attr("type"), size) {
+                            (Some("down"), 8) => 1,
+                            (Some("down"), 15) => 2,
+                            (Some("up"), 8) => -1,
+                            (Some("up"), 15) => -2,
+                            (Some("stop"), _) => 0,
+                            _ => {
+                                return Err(Self::error("unsupported octave-shift is undefined"));
+                            }
+                        };
+                        items.push(Item::Ottava(octaves));
+                    }
                     "rehearsal" => items.push(Item::Attach(Attachment::Text {
                         direction: text_direction,
                         text: child.text.trim().to_string(),
@@ -902,6 +929,7 @@ impl Interpreter {
         for item in items {
             match item {
                 Item::Attach(attachment) => self.pending.push(attachment),
+                Item::Ottava(octaves) => self.emit_context(Event::Ottava(octaves)),
                 Item::Words(text) => {
                     if is_tempo {
                         words.push(text);

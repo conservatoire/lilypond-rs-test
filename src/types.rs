@@ -147,6 +147,12 @@ pub enum Attachment {
     /// Extended trill span end: LilyPond `\stopTrillSpan`,
     /// ABC `!trill)!`, MusicXML wavy-line stop.
     TrillEnd,
+    /// Sustain pedal down: LilyPond `\sustainOn`, MusicXML
+    /// pedal type=start. ABC has no pedal decoration.
+    PedalStart,
+    /// Sustain pedal up: LilyPond `\sustainOff`, MusicXML
+    /// pedal type=stop.
+    PedalEnd,
     /// Named articulation or ornament, e.g. `staccato`, `fermata`.
     Articulation {
         name: String,
@@ -315,6 +321,10 @@ pub enum Event {
     Simultaneous(Vec<Vec<Event>>),
     LineBreak,
     PageBreak,
+    /// Octave shift in octaves: LilyPond `\ottava #n` (0 ends
+    /// the shift), MusicXML octave-shift direction. ABC has no
+    /// octave-shift notation.
+    Ottava(i32),
 }
 
 /// A parsed music expression.

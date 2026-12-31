@@ -618,6 +618,14 @@ impl Parser<'_> {
             }
             "tempo" => self.parse_tempo(),
             "bar" => Ok(Event::BarLine(self.parse_string()?)),
+            "ottava" => {
+                // \ottava #n, n in octaves, 0 ends the shift.
+                if !self.eat("#") {
+                    return Err(self.error("expected # after \\ottava"));
+                }
+                let sign = if self.eat("-") { -1 } else { 1 };
+                Ok(Event::Ottava(sign * self.parse_uint()? as i32))
+            }
             "break" => Ok(Event::LineBreak),
             "pageBreak" => Ok(Event::PageBreak),
             _ => Err(self.error("unsupported command")),
@@ -752,6 +760,12 @@ impl Parser<'_> {
                     }
                     Some(name) if name == "stopTrillSpan" => {
                         attachments.push(Attachment::TrillEnd);
+                    }
+                    Some(name) if name == "sustainOn" => {
+                        attachments.push(Attachment::PedalStart);
+                    }
+                    Some(name) if name == "sustainOff" => {
+                        attachments.push(Attachment::PedalEnd);
                     }
                     Some(name) if ARTICULATIONS.contains(&name.as_str()) => {
                         attachments.push(Attachment::Articulation {

@@ -1058,12 +1058,12 @@ fn musicxml_direction_words_and_cue() {
 <note><cue/><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
 </measure></part></score-partwise>"#;
     assert!(parse_musicxml(cue).is_err());
-    let pedal = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
+    let dashes = r#"<score-partwise version="4.0"><part id="P1"><measure number="1">
 <attributes><divisions>1</divisions></attributes>
-<direction><direction-type><pedal type="start"/></direction-type></direction>
+<direction><direction-type><dashes type="start"/></direction-type></direction>
 <note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>
 </measure></part></score-partwise>"#;
-    assert!(parse_musicxml(pedal).is_err());
+    assert!(parse_musicxml(dashes).is_err());
 }
 
 #[test]
@@ -1156,4 +1156,157 @@ fn abc_user_defined_symbols() {
     assert!(parse_abc("X:1\nU: T = !nosuch!\nK:C\nTC |\n").is_err());
     assert!(parse_abc("X:1\nU: C = !trill!\nK:C\nCC |\n").is_err());
     assert!(parse_abc("X:1\nU: TT = !trill!\nK:C\nTC |\n").is_err());
+}
+
+#[test]
+// ABC symbol lines align like lyrics on previous notes/chords:
+// * skips a note, | advances to the next bar, rests take no
+// symbol, adjacent s: lines stack on the same notes, and a
+// later s: line continues after the aligned notes. The stacked
+// example is the ABC standard's own equivalence.
+fn abc_symbol_lines() {
+    let attachments_of = |source: &str| -> Vec<Vec<Attachment>> {
+        parse_abc(source)
+            .unwrap()
+            .events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Note { attachments, .. } | Event::Chord { attachments, .. } => {
+                    Some(attachments.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let articulation = |name: &str| Attachment::Articulation {
+        name: name.to_string(),
+        direction: Direction::Neutral,
+    };
+    // Stacked s: lines from the standard: "C" on first C, "Am"
+    // and !>! (accent) on E; the rest z takes no symbol.
+    let stacked = "X:1\nL:1/4\nK:C\nC2 C2 Ez A2|\ns: \"C\" * \"Am\" * |\ns: * * !>! * |\n";
+    assert_eq!(
+        attachments_of(stacked),
+        vec![
+            vec![Attachment::Text {
+                direction: Direction::Neutral,
+                text: "C".to_string()
+            }],
+            vec![],
+            vec![
+                Attachment::Text {
+                    direction: Direction::Neutral,
+                    text: "Am".to_string()
+                },
+                articulation("accent")
+            ],
+            vec![],
+        ]
+    );
+    // Bar advance and continuation after aligned notes.
+    let continued = "X:1\nL:1/4\nK:C\nC D | E F |\ns: !pp! | !f! *\nG A |\ns: !trill! *\n";
+    assert_eq!(
+        attachments_of(continued),
+        vec![
+            vec![Attachment::Dynamic("pp".to_string())],
+            vec![],
+            vec![Attachment::Dynamic("f".to_string())],
+            vec![],
+            vec![articulation("trill")],
+            vec![],
+        ]
+    );
+    // More symbols than notes is an error, not a silent drop.
+    assert!(parse_abc("X:1\nL:1/4\nK:C\nC |\ns: * !f!\n").is_err());
+}
+
+#[test]
+// U: definitions may be annotations, and !nil! de-assigns a
+// symbol so it produces nothing. Symbols outside H-W, h-w, ~
+// are not redefinable.
+fn abc_user_symbol_annotation_and_nil() {
+    let source = "X:1\nL:1/4\nU: p = \"^+\"\nU: T = !nil!\nK:C\npC TD |\n";
+    let music = parse_abc(source).unwrap();
+    let attachments: Vec<Vec<Attachment>> = music
+        .events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Note { attachments, .. } => Some(attachments.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        attachments,
+        vec![
+            vec![Attachment::Text {
+                direction: Direction::Up,
+                text: "+".to_string()
+            }],
+            vec![],
+        ]
+    );
+    assert!(parse_abc("X:1\nU: . = !accent!\nK:C\n.C |\n").is_err());
+}
+
+#[test]
+// Sustain pedal and octave shift have neutral forms (LilyPond
+// \sustainOn/\sustainOff and \ottava, MusicXML pedal and
+// octave-shift directions) and are ABC conversion errors, since
+// ABC has neither. Pedal change/sostenuto, harmony, lyric, and
+// cue notes stay explicit MusicXML errors: harmony needs a
+// chord-symbol form distinct from annotation text, lyrics a
+// syllable alignment form, and cue a flag with a sounding
+// part; none is defined yet.
+fn pedal_and_ottava() {
+    let music =
+        parse_music("{ \\ottava #1 c'4\\sustainOn d'4\\sustainOff \\ottava #0 e'4 }").unwrap();
+    assert_eq!(music.events[0], Event::Ottava(1));
+    assert_eq!(music.events[3], Event::Ottava(0));
+    assert_eq!(parse_music(&print_music(&music)).unwrap(), music);
+    let xml = print_musicxml(&music).unwrap();
+    assert!(xml.contains("<pedal type=\"start\"/>"), "xml: {xml}");
+    assert!(xml.contains("<pedal type=\"stop\"/>"), "xml: {xml}");
+    assert!(
+        xml.contains("<octave-shift type=\"down\" size=\"8\"/>"),
+        "xml: {xml}"
+    );
+    assert!(
+        xml.contains("<octave-shift type=\"stop\" size=\"8\"/>"),
+        "xml: {xml}"
+    );
+    assert_eq!(parse_musicxml(&xml).unwrap(), music);
+    assert!(print_abc(&music).is_err());
+    // 8vb and 15ma sizes.
+    for (lily, kind, size) in [(-1, "up", 8), (2, "down", 15), (-2, "up", 15)] {
+        let music = parse_music(&format!("{{ \\ottava #{lily} c'4 }}")).unwrap();
+        let xml = print_musicxml(&music).unwrap();
+        assert!(
+            xml.contains(&format!("<octave-shift type=\"{kind}\" size=\"{size}\"/>")),
+            "xml: {xml}"
+        );
+        assert_eq!(parse_musicxml(&xml).unwrap(), music);
+    }
+    let wrap = |inner: &str| {
+        format!(
+            "<score-partwise version=\"4.0\"><part id=\"P1\"><measure number=\"1\">\
+             <attributes><divisions>1</divisions></attributes>{inner}</measure></part></score-partwise>"
+        )
+    };
+    let note = "<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type></note>";
+    assert!(
+        parse_musicxml(&wrap(&format!(
+            "<direction><direction-type><pedal type=\"change\"/></direction-type></direction>{note}"
+        )))
+        .is_err()
+    );
+    assert!(
+        parse_musicxml(&wrap(&format!(
+            "<harmony><root><root-step>C</root-step></root><kind>major</kind></harmony>{note}"
+        )))
+        .is_err()
+    );
+    assert!(parse_musicxml(&wrap(
+        "<note><pitch><step>C</step><octave>4</octave></pitch><duration>1</duration><voice>1</voice><type>quarter</type><lyric><text>la</text></lyric></note>"
+    ))
+    .is_err());
 }

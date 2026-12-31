@@ -48,9 +48,10 @@ from ABC and MusicXML:
   common non-standard `R` roll and `J` slide, and `!...!` names),
   dynamics/hairpins,
   annotations, broken rhythm, bar lines, `U:` symbol
-  redefinition (one symbol per field, replacing its built-in
-  meaning; unknown decorations and note-letter symbols are
-  errors), and volta repeats with
+  redefinition (symbols `H-W`, `h-w`, `~`, to a decoration or
+  annotation, `!nil!` de-assigns), symbol lines `s:` aligned
+  like lyrics on previous notes/chords (`*` skips, `|` advances
+  a bar, adjacent lines stack), and volta repeats with
   endings (including implicit repeat starts). The last ending is
   bounded by the first ending's duration, as ABC gives it no
   explicit end marker. Header metadata other than metre, unit
@@ -64,6 +65,10 @@ from ABC and MusicXML:
   `other-articulation`), dynamics, grace notes,
   simultaneous branches as voices with backup, repeat count as
   `times`
+- Sustain pedal (`\sustainOn` / `\sustainOff`, MusicXML pedal
+  start/stop) and octave shift (`\ottava #n`, MusicXML
+  octave-shift) in the neutral form; ABC has neither, so ABC
+  output is a conversion error for both
 - MusicXML input (`parse_musicxml`): score-partwise, one part,
   divisions and tuplet time-modification resolved into nominal
   durations, nested tuplets by bracket number and ratio (a
@@ -76,9 +81,12 @@ from ABC and MusicXML:
   words alone are a text attachment), segno/coda and rehearsal
   directions, notations including `other-*` names, beams,
   repeat/ending barlines, implicit measures as
-  pickup length, and print breaks. Cue notes and unsupported
-  direction types (pedal, octave-shift, dashes, bracket, and the
-  rest) are errors, not silently dropped. Measures are separated
+  pickup length, and print breaks. Cue notes, harmony, lyrics,
+  pedal change/discontinue/resume, and unsupported direction
+  types (dashes, bracket, and the rest) are errors, not
+  silently dropped: harmony needs a chord-symbol form distinct
+  from annotation text, lyrics a syllable alignment form, and
+  cue notes a flag with a sounding part, none defined yet Measures are separated
   by bar checks unless an explicit barline or repeat marker
   separates them
 - Round trips LilyPond -> ABC -> neutral, LilyPond -> MusicXML ->
@@ -121,8 +129,8 @@ Not yet defined, and deliberately not invented here:
   staves/parts/voices, lyrics, figured bass, chord symbols,
   transpose/chordmode/lyrics modes, explicit ABC key signatures,
   ABC multi-voice layout, MusicXML score-timewise and opus,
-  MusicXML cue notes (no cue flag in the neutral form), pedal /
-  octave-shift / dashes / bracket directions, ABC symbol lines
+  MusicXML cue notes (no cue flag in the neutral form), pedal
+  change/sostenuto, dashes / bracket directions
 - Scheme embedding
 - `\header`, `\score`, and `\layout` semantics
 - Note-name languages other than the default (nederlands)

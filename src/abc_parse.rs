@@ -43,8 +43,13 @@ struct Parser {
     next_factor: Option<(u32, u32)>,
     body_started: bool,
     voices: Vec<String>,
-    // U: user-defined decoration symbols, char to decoration name.
+    // U: user-defined symbols, char to definition (!name! or
+    // "text" annotation; !nil! de-assigns).
     user_symbols: HashMap<char, String>,
+    // Symbol-line alignment: notes/chords already aligned by a
+    // previous s: line, and the start of an adjacent s: stack.
+    symbol_cursor: usize,
+    symbol_stack_start: Option<usize>,
 }
 
 impl Parser {
@@ -99,6 +104,9 @@ impl Parser {
     // Emit an event, collecting it into open tuplets when it is
     // note-like. Grace notes collect without counting as a slot.
     fn emit(&mut self, event: Event) {
+        if matches!(event, Event::Note { .. } | Event::Chord { .. }) {
+            self.symbol_stack_start = None;
+        }
         let counts = matches!(
             event,
             Event::Note { .. }
@@ -696,14 +704,7 @@ impl Parser {
             return Err(self.error("unterminated annotation"));
         }
         self.pos += 1;
-        let (direction, text) = match text.strip_prefix('^') {
-            Some(rest) => (Direction::Up, rest.to_string()),
-            None => match text.strip_prefix('_') {
-                Some(rest) => (Direction::Down, rest.to_string()),
-                None => (Direction::Neutral, text),
-            },
-        };
-        self.pending.push(Attachment::Text { direction, text });
+        self.pending.push(text_attachment(&text));
         Ok(())
     }
 
@@ -849,6 +850,7 @@ impl Parser {
                 }
             }
             'U' => self.user_symbol_field(value)?,
+            's' => self.symbol_line(value)?,
             'W' | 'w' => {
                 return Err(self.error("ABC lyrics are undefined"));
             }
@@ -860,11 +862,11 @@ impl Parser {
         Ok(())
     }
 
-    // U: field: redefine one decoration symbol, as in
-    // `U: T = !accent!`. The symbol then means that decoration
-    // in the body, replacing any built-in meaning.
+    // U: field: assign a redefinable symbol (H-W, h-w, ~) to a
+    // decoration or annotation, as in `U: T = !accent!` or
+    // `U: p = "^+"`. `!nil!` / `!none!` de-assigns the symbol.
     fn user_symbol_field(&mut self, value: &str) -> Result<(), ParseError> {
-        let (symbol, decoration) = value
+        let (symbol, definition) = value
             .split_once('=')
             .ok_or_else(|| self.error("invalid U: field"))?;
         let mut symbol_chars = symbol.trim().chars();
@@ -872,31 +874,192 @@ impl Parser {
             .next()
             .filter(|_| symbol_chars.next().is_none())
             .ok_or_else(|| self.error("U: symbol must be one character"))?;
-        // Note letters and structural characters keep their meaning.
-        if matches!(
-            symbol,
-            'A'..='G' | 'a'..='g' | 'z' | 'x' | 'y' | 'Z' | '|' | ':' | '[' | ']' | '('
-                | ')' | '{' | '}' | '<' | '>' | '-' | '\'' | ',' | '"' | '%' | '!' | '+'
-                | '/' | '0'..='9'
-        ) || symbol.is_whitespace()
-        {
-            return Err(self.error("U: symbol conflicts with ABC notation"));
+        if !matches!(symbol, 'H'..='W' | 'h'..='w' | '~') {
+            return Err(self.error("U: symbol is not redefinable (H-W, h-w, ~)"));
         }
-        let decoration = decoration.trim();
-        let name = decoration
+        let definition = definition.trim();
+        if let Some(name) = definition
             .strip_prefix('!')
             .and_then(|rest| rest.strip_suffix('!'))
             .or_else(|| {
-                decoration
+                definition
                     .strip_prefix('+')
                     .and_then(|rest| rest.strip_suffix('+'))
             })
-            .filter(|name| !name.is_empty())
-            .ok_or_else(|| self.error("U: decoration must be !name!"))?;
-        // Reject unknown decorations at the definition.
-        self.decoration_named(name)?;
-        self.user_symbols.insert(symbol, name.to_string());
+        {
+            if name.is_empty() {
+                return Err(self.error("U: empty decoration"));
+            }
+            // Reject unknown decorations at the definition;
+            // nil/none de-assign instead.
+            if name != "nil" && name != "none" {
+                self.decoration_named(name)?;
+            }
+            self.user_symbols.insert(symbol, format!("!{name}!"));
+        } else if definition.starts_with('"') && definition.ends_with('"') && definition.len() >= 2
+        {
+            self.user_symbols.insert(symbol, definition.to_string());
+        } else {
+            return Err(self.error("U: definition must be !name! or \"text\""));
+        }
         Ok(())
+    }
+
+    // Attachment for a U: definition used in the body. None for
+    // a de-assigned (!nil!) symbol.
+    fn user_symbol_attachment(&self, definition: &str) -> Result<Option<Attachment>, ParseError> {
+        if let Some(name) = definition
+            .strip_prefix('!')
+            .and_then(|rest| rest.strip_suffix('!'))
+        {
+            if name == "nil" || name == "none" {
+                return Ok(None);
+            }
+            return self.decoration_named(name).map(Some);
+        }
+        let text = definition
+            .strip_prefix('"')
+            .and_then(|rest| rest.strip_suffix('"'))
+            .ok_or_else(|| self.error("invalid U: definition"))?;
+        Ok(Some(text_attachment(text)))
+    }
+
+    // s: symbol line: decorations and annotations aligned on
+    // the notes/chords before it, as lyrics align. `*` skips
+    // one note, `|` advances to the next bar; grace notes,
+    // rests, and spacers take no symbol. Adjacent s: lines
+    // stack on the same notes; a later s: line continues after
+    // the notes the previous one aligned.
+    fn symbol_line(&mut self, value: &str) -> Result<(), ParseError> {
+        self.flush_tuplet();
+        let start = self.symbol_stack_start.unwrap_or(self.symbol_cursor);
+        let mut index = start;
+        let mut chars = value.chars().peekable();
+        while let Some(c) = chars.next() {
+            match c {
+                c if c.is_whitespace() => {}
+                '*' => index += 1,
+                '|' => index = self.next_bar_note_index(index),
+                '!' | '+' => {
+                    let mut name = String::new();
+                    for next in chars.by_ref() {
+                        if next == c {
+                            break;
+                        }
+                        name.push(next);
+                    }
+                    let attachment = self.decoration_named(&name)?;
+                    self.attach_symbol(index, attachment)?;
+                    index += 1;
+                }
+                '"' => {
+                    let mut text = String::new();
+                    for next in chars.by_ref() {
+                        if next == '"' {
+                            break;
+                        }
+                        text.push(next);
+                    }
+                    self.attach_symbol(index, text_attachment(&text))?;
+                    index += 1;
+                }
+                _ => return Err(self.error("unsupported symbol in s: line")),
+            }
+        }
+        // All notes before this line are aligned, blank or not.
+        self.symbol_cursor = self.note_chord_count();
+        self.symbol_stack_start = Some(start);
+        Ok(())
+    }
+
+    // Count of alignment targets (notes and chords) so far.
+    fn note_chord_count(&self) -> usize {
+        fn count(events: &[Event]) -> usize {
+            events
+                .iter()
+                .map(|event| match event {
+                    Event::Note { .. } | Event::Chord { .. } => 1,
+                    Event::Tuplet { events, .. } => count(events),
+                    _ => 0,
+                })
+                .sum()
+        }
+        self.marks
+            .iter()
+            .map(|mark| match mark {
+                Mark::Event(event) => count(std::slice::from_ref(event)),
+                _ => 0,
+            })
+            .sum()
+    }
+
+    // Index of the first note/chord after the next bar line at
+    // or after the given alignment index.
+    fn next_bar_note_index(&self, from: usize) -> usize {
+        fn scan(events: &[Event], index: &mut usize, from: usize) -> Option<usize> {
+            for event in events {
+                match event {
+                    Event::Note { .. } | Event::Chord { .. } => *index += 1,
+                    Event::Tuplet { events, .. } => {
+                        if let Some(found) = scan(events, index, from) {
+                            return Some(found);
+                        }
+                    }
+                    Event::BarCheck | Event::BarLine(_) if *index >= from => {
+                        return Some(*index);
+                    }
+                    _ => {}
+                }
+            }
+            None
+        }
+        let mut index = 0;
+        for mark in &self.marks {
+            if let Mark::Event(event) = mark
+                && let Some(found) = scan(std::slice::from_ref(event), &mut index, from)
+            {
+                return found;
+            }
+        }
+        index
+    }
+
+    // Attach a symbol-line attachment to the index-th note/chord.
+    fn attach_symbol(&mut self, target: usize, attachment: Attachment) -> Result<(), ParseError> {
+        fn attach(
+            events: &mut [Event],
+            index: &mut usize,
+            target: usize,
+            attachment: &Attachment,
+        ) -> bool {
+            for event in events {
+                match event {
+                    Event::Note { attachments, .. } | Event::Chord { attachments, .. } => {
+                        if *index == target {
+                            attachments.push(attachment.clone());
+                            return true;
+                        }
+                        *index += 1;
+                    }
+                    Event::Tuplet { events, .. } => {
+                        if attach(events, index, target, attachment) {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            false
+        }
+        let mut index = 0;
+        for mark in &mut self.marks {
+            if let Mark::Event(event) = mark
+                && attach(std::slice::from_mut(event), &mut index, target, &attachment)
+            {
+                return Ok(());
+            }
+        }
+        Err(self.error("s: symbol with no note to align on"))
     }
 
     // Key field: tonic/mode, clef=, none. Explicit accidentals and
@@ -948,10 +1111,11 @@ impl Parser {
                 continue;
             }
             // U: redefined symbol replaces its built-in meaning.
-            if let Some(name) = self.user_symbols.get(&c).cloned() {
+            if let Some(definition) = self.user_symbols.get(&c).cloned() {
                 self.pos += 1;
-                let attachment = self.decoration_named(&name)?;
-                self.pending.push(attachment);
+                if let Some(attachment) = self.user_symbol_attachment(&definition)? {
+                    self.pending.push(attachment);
+                }
                 continue;
             }
             match c {
@@ -1027,6 +1191,20 @@ impl Parser {
         })?;
         Ok(Music { events })
     }
+}
+
+// Attachment for quoted annotation/chord-symbol text. A leading
+// ^ or _ gives placement; plain text is neutral (the chord
+// symbol distinction is undefined in the neutral form).
+fn text_attachment(text: &str) -> Attachment {
+    let (direction, text) = match text.strip_prefix('^') {
+        Some(rest) => (Direction::Up, rest.to_string()),
+        None => match text.strip_prefix('_') {
+            Some(rest) => (Direction::Down, rest.to_string()),
+            None => (Direction::Neutral, text.to_string()),
+        },
+    };
+    Attachment::Text { direction, text }
 }
 
 // Default unit length for a metre: 1/16 below 3/4, else 1/8.
@@ -1181,6 +1359,8 @@ pub fn parse_abc(source: &str) -> Result<Music, ParseError> {
         body_started: false,
         voices: Vec::new(),
         user_symbols: HashMap::new(),
+        symbol_cursor: 0,
+        symbol_stack_start: None,
     }
     .parse()
 }

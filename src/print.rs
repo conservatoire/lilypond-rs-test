@@ -83,6 +83,8 @@ fn print_attachment(attachment: &Attachment) -> String {
         Attachment::BeamEnd => "]".to_string(),
         Attachment::TrillStart => "\\startTrillSpan".to_string(),
         Attachment::TrillEnd => "\\stopTrillSpan".to_string(),
+        Attachment::PedalStart => "\\sustainOn".to_string(),
+        Attachment::PedalEnd => "\\sustainOff".to_string(),
         Attachment::CrescendoStart => "\\<".to_string(),
         Attachment::DecrescendoStart => "\\>".to_string(),
         Attachment::HairpinEnd => "\\!".to_string(),
@@ -258,6 +260,7 @@ fn print_event(event: &Event) -> String {
         }
         Event::LineBreak => "\\break".to_string(),
         Event::PageBreak => "\\pageBreak".to_string(),
+        Event::Ottava(octaves) => format!("\\ottava #{octaves}"),
     }
 }
 
