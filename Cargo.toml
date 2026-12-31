@@ -1,0 +1,12 @@
+[package]
+name = "lilypond"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+description = "LilyPond, ABC, and MusicXML mutual conversion library in Rust"
+
+[[test]]
+name = "formal"
+path = "test/formal.rs"
+
+[profile.release]
